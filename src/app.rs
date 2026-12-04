@@ -7,10 +7,12 @@ use std::time::{Duration, Instant};
 
 use crate::bigfiles::{self, BigFile, DupGroup};
 use crate::cleaner::{self, Category, CleanReport, ScanResult};
+use crate::diskusage::{self, FolderSlice};
 use crate::icons::{self, Icon};
 use crate::startup::{self, StartupEntry};
 use crate::sys::{self, Monitor};
 use crate::theme as t;
+use crate::uninstaller::{self, InstalledApp};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Layout, RichText, Rounding, ScrollArea, Sense, Stroke,
     Vec2,
@@ -20,7 +22,9 @@ use eframe::egui::{
 enum Page {
     Dashboard,
     Cleanup,
+    Disk,
     Files,
+    Programs,
     Startup,
     Processes,
     About,
@@ -31,7 +35,9 @@ impl Page {
         match self {
             Page::Dashboard => Icon::Gauge,
             Page::Cleanup => Icon::Sparkles,
+            Page::Disk => Icon::Disk,
             Page::Files => Icon::Folder,
+            Page::Programs => Icon::Package,
             Page::Startup => Icon::Bolt,
             Page::Processes => Icon::Bars,
             Page::About => Icon::Info,
@@ -41,7 +47,9 @@ impl Page {
         match self {
             Page::Dashboard => "Обзор",
             Page::Cleanup => "Очистка",
+            Page::Disk => "Диск",
             Page::Files => "Файлы",
+            Page::Programs => "Программы",
             Page::Startup => "Автозагрузка",
             Page::Processes => "Процессы",
             Page::About => "О программе",
@@ -51,7 +59,9 @@ impl Page {
         match self {
             Page::Dashboard => "Состояние системы в реальном времени",
             Page::Cleanup => "Безопасная очистка мусора — всё уходит в Корзину",
+            Page::Disk => "Какие папки занимают место на диске C:",
             Page::Files => "Крупные файлы и дубликаты на диске",
+            Page::Programs => "Установленные программы и их удаление",
             Page::Startup => "Программы, стартующие вместе с Windows",
             Page::Processes => "Что нагружает процессор и память",
             Page::About => "TuneForge — открытый проект на Rust",
@@ -110,6 +120,21 @@ struct StartupState {
     msg: Option<String>,
 }
 
+struct DiskState {
+    slices: Option<Vec<FolderSlice>>,
+    busy: bool,
+    progress: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    rx: Option<mpsc::Receiver<Vec<FolderSlice>>>,
+    used: u64,
+    total: u64,
+}
+
+struct ProgramsState {
+    apps: Option<Vec<InstalledApp>>,
+    filter: String,
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum ProcSort {
     Cpu,
@@ -124,6 +149,8 @@ pub struct TuneForgeApp {
     clean: CleanState,
     files: FilesState,
     startup: StartupState,
+    disk: DiskState,
+    programs: ProgramsState,
     proc_filter: String,
     proc_sort: ProcSort,
     proc_desc: bool,
@@ -168,6 +195,19 @@ impl TuneForgeApp {
                 entries: None,
                 msg: None,
             },
+            disk: DiskState {
+                slices: None,
+                busy: false,
+                progress: Arc::new(AtomicU64::new(0)),
+                cancel: Arc::new(AtomicBool::new(false)),
+                rx: None,
+                used: 0,
+                total: 0,
+            },
+            programs: ProgramsState {
+                apps: None,
+                filter: String::new(),
+            },
             proc_filter: String::new(),
             proc_sort: ProcSort::Cpu,
             proc_desc: true,
@@ -209,49 +249,57 @@ impl TuneForgeApp {
                 );
             });
         });
-        ui.add_space(22.0);
-        ui.label(
-            RichText::new("ИНСТРУМЕНТЫ")
-                .size(9.5)
-                .color(t::FAINT)
-                .extra_letter_spacing(1.2),
-        );
-        ui.add_space(6.0);
+        let nav_height = (ui.available_height() - 170.0).max(180.0);
+        ScrollArea::vertical()
+            .max_height(nav_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.add_space(16.0);
+                ui.label(
+                    RichText::new("ИНСТРУМЕНТЫ")
+                        .size(9.5)
+                        .color(t::FAINT)
+                        .extra_letter_spacing(1.2),
+                );
+                ui.add_space(6.0);
 
-        for p in [
-            Page::Dashboard,
-            Page::Cleanup,
-            Page::Files,
-            Page::Startup,
-            Page::Processes,
-        ] {
-            if t::nav_item(ui, p.icon(), p.label(), self.page == p).clicked() {
-                self.page = p;
-            }
-        }
-        ui.add_space(14.0);
-        ui.label(
-            RichText::new("ПРИЛОЖЕНИЕ")
-                .size(9.5)
-                .color(t::FAINT)
-                .extra_letter_spacing(1.2),
-        );
-        ui.add_space(6.0);
-        if t::nav_item(
-            ui,
-            Page::About.icon(),
-            Page::About.label(),
-            self.page == Page::About,
-        )
-        .clicked()
-        {
-            self.page = Page::About;
-        }
+                for p in [
+                    Page::Dashboard,
+                    Page::Cleanup,
+                    Page::Disk,
+                    Page::Files,
+                    Page::Programs,
+                    Page::Startup,
+                    Page::Processes,
+                ] {
+                    if t::nav_item(ui, p.icon(), p.label(), self.page == p).clicked() {
+                        self.page = p;
+                    }
+                }
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("ПРИЛОЖЕНИЕ")
+                        .size(9.5)
+                        .color(t::FAINT)
+                        .extra_letter_spacing(1.2),
+                );
+                ui.add_space(6.0);
+                if t::nav_item(
+                    ui,
+                    Page::About.icon(),
+                    Page::About.label(),
+                    self.page == Page::About,
+                )
+                .clicked()
+                {
+                    self.page = Page::About;
+                }
+            });
 
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("v0.1.2 · MIT License")
+                RichText::new("v0.2.0 · MIT License")
                     .size(10.0)
                     .color(t::FAINT),
             );
@@ -314,7 +362,9 @@ impl TuneForgeApp {
                 match self.page {
                     Page::Dashboard => self.dashboard(ui),
                     Page::Cleanup => self.cleanup_page(ui),
+                    Page::Disk => self.disk_page(ui),
                     Page::Files => self.files_page(ui),
+                    Page::Programs => self.programs_page(ui),
                     Page::Startup => self.startup_page(ui),
                     Page::Processes => self.processes_page(ui),
                     Page::About => self.about_page(ui),
@@ -369,6 +419,8 @@ impl TuneForgeApp {
             );
         });
 
+        ui.add_space(2.0);
+        self.health_card(ui);
         ui.add_space(6.0);
         ui.columns(2, |cols| {
             // quick actions
@@ -687,7 +739,7 @@ impl TuneForgeApp {
         let selected = self.clean.selected.contains(cat.id);
         let scanning = self.clean.phase == CleanPhase::Scanning;
         let res = self.clean.results.get(cat.id).cloned().unwrap_or_default();
-        t::card().show(ui, |ui| {
+        t::card_selectable(selected).show(ui, |ui| {
             ui.horizontal(|ui| {
                 let mut on = selected;
                 if ui.checkbox(&mut on, "").changed() {
@@ -812,6 +864,18 @@ impl TuneForgeApp {
                 });
             }
         });
+
+        if self.files.big.is_none() && self.files.dups.is_none() && !job_active {
+            t::card().show(ui, |ui| {
+                t::empty_state(
+                    ui,
+                    Icon::Search,
+                    "Пока ничего не найдено",
+                    "Запустите поиск крупных файлов или дубликатов — результаты появятся здесь",
+                );
+            });
+            ui.add_space(6.0);
+        }
 
         ui.add_space(6.0);
         if let Some(list) = self.files.big.clone() {
@@ -1017,11 +1081,11 @@ impl TuneForgeApp {
             t::divider(ui);
             let entries = self.startup.entries.take().unwrap_or_default();
             if entries.is_empty() {
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("Записи автозагрузки не найдены (или нет доступа к реестру).")
-                        .size(12.0)
-                        .color(t::MUTED),
+                t::empty_state(
+                    ui,
+                    Icon::Package,
+                    "Записей нет",
+                    "Автозагрузка пуста или реестр недоступен",
                 );
             }
             let mut action: Option<(String, bool)> = None;
@@ -1229,7 +1293,7 @@ impl TuneForgeApp {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("TuneForge").font(t::bold(22.0)).color(t::TEXT));
                     ui.label(
-                        RichText::new("v0.1.2 · открытый проект · MIT License")
+                        RichText::new("v0.2.0 · открытый проект · MIT License")
                             .size(11.5)
                             .color(t::MUTED),
                     );
@@ -1238,8 +1302,9 @@ impl TuneForgeApp {
             ui.add_space(12.0);
             ui.label(
                 RichText::new(
-                    "TuneForge очищает диск от безопасного мусора, находит крупные файлы и дубликаты, \
-                     управляет автозагрузкой и освобождает оперативную память. Всё удаляется в Корзину — \
+                    "TuneForge оценивает состояние системы, очищает диск от безопасного мусора, показывает, какие папки \
+                     занимают место, находит крупные файлы и дубликаты, управляет установленными программами и \
+                     автозагрузкой, освобождает оперативную память. Всё удаляется в Корзину — \
                      вы можете восстановить любой файл.",
                 )
                 .size(12.5)
@@ -1269,6 +1334,510 @@ impl TuneForgeApp {
                 .color(t::YELLOW),
             );
         });
+    }
+
+    // ---------------- disk / programs ----------------
+
+    fn health_card(&mut self, ui: &mut egui::Ui) {
+        let disk = self.monitor.disk_pct();
+        let mem = self.monitor.mem_pct();
+        let junk: u64 = self.clean.results.values().map(|r| r.bytes).sum();
+        let startup_n = self.startup.entries.as_ref().map(|v| v.len()).unwrap_or(0);
+        let gb: u64 = 1024 * 1024 * 1024;
+
+        let mut score = 100i32;
+        let mut tips: Vec<(Icon, String, Option<Page>)> = Vec::new();
+        if disk > 85.0 {
+            score -= 20;
+            tips.push((
+                Icon::Disk,
+                format!("Диск заполнен на {disk:.0}%"),
+                Some(Page::Disk),
+            ));
+        } else if disk > 70.0 {
+            score -= 8;
+            tips.push((
+                Icon::Disk,
+                format!("Диск заполнен на {disk:.0}%"),
+                Some(Page::Disk),
+            ));
+        }
+        if mem > 85.0 {
+            score -= 12;
+            tips.push((Icon::Bolt, format!("Память загружена на {mem:.0}%"), None));
+        } else if mem > 70.0 {
+            score -= 4;
+        }
+        if junk > 3 * gb {
+            score -= 12;
+            tips.push((
+                Icon::Sparkles,
+                format!("Мусора: {}", t::fmt_bytes(junk)),
+                Some(Page::Cleanup),
+            ));
+        } else if junk > 512 * 1024 * 1024 {
+            score -= 4;
+            tips.push((
+                Icon::Sparkles,
+                format!("Мусора: {}", t::fmt_bytes(junk)),
+                Some(Page::Cleanup),
+            ));
+        }
+        if startup_n > 20 {
+            score -= 8;
+            tips.push((
+                Icon::Bolt,
+                format!("В автозагрузке {startup_n} программ"),
+                Some(Page::Startup),
+            ));
+        }
+        let score = score.clamp(35, 100);
+        let color = if score >= 85 {
+            t::GREEN
+        } else if score >= 65 {
+            t::YELLOW
+        } else {
+            t::RED
+        };
+        let rating = if score >= 85 {
+            "Отлично"
+        } else if score >= 65 {
+            "Хорошо"
+        } else {
+            "Требует внимания"
+        };
+        tips.truncate(3);
+
+        t::card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                t::ring(
+                    ui,
+                    86.0,
+                    score as f32 / 100.0,
+                    color,
+                    "",
+                    &score.to_string(),
+                );
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new("Состояние системы")
+                            .font(t::bold(16.0))
+                            .color(t::TEXT),
+                    );
+                    ui.label(RichText::new(rating).size(11.5).color(color));
+                    ui.add_space(3.0);
+                    if tips.is_empty() {
+                        ui.label(
+                            RichText::new("Проблем не найдено — система в хорошей форме.")
+                                .size(11.5)
+                                .color(t::MUTED),
+                        );
+                    } else {
+                        for (icon, text, page) in tips.iter() {
+                            if t::button(ui, *icon, text, t::BtnKind::Link).clicked() {
+                                if let Some(p) = page {
+                                    self.page = *p;
+                                }
+                            }
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn start_disk_scan(&mut self) {
+        if self.disk.busy {
+            return;
+        }
+        self.disk.busy = true;
+        self.disk.progress.store(0, Ordering::SeqCst);
+        self.disk.cancel.store(false, Ordering::SeqCst);
+        let (total, free) = diskusage::disk_space();
+        self.disk.total = total;
+        self.disk.used = total.saturating_sub(free);
+
+        let roots: Vec<(String, PathBuf)> = vec![
+            ("Windows".into(), PathBuf::from("C:/Windows")),
+            ("Program Files".into(), PathBuf::from("C:/Program Files")),
+            (
+                "Program Files (x86)".into(),
+                PathBuf::from("C:/Program Files (x86)"),
+            ),
+            ("ProgramData".into(), PathBuf::from("C:/ProgramData")),
+            ("Пользователи".into(), PathBuf::from("C:/Users")),
+        ];
+        let p2 = self.disk.progress.clone();
+        let cancel = self.disk.cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.disk.rx = Some(rx);
+        std::thread::spawn(move || {
+            let prog = |b: u64| {
+                p2.store(b, Ordering::Relaxed);
+            };
+            let slices = diskusage::scan(&roots, &cancel, &prog);
+            let _ = tx.send(slices);
+        });
+    }
+
+    fn disk_page(&mut self, ui: &mut egui::Ui) {
+        let busy = self.disk.busy;
+        let used = self.disk.used;
+        let total = self.disk.total;
+        let scanned_now = self.disk.progress.load(Ordering::Relaxed);
+
+        t::card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                t::heading_icon(
+                    ui,
+                    Icon::Disk,
+                    "Использование диска C:",
+                    "Считает размеры системных папок",
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let mut start = false;
+                    let mut cancel = false;
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if t::button(
+                            ui,
+                            Icon::Search,
+                            if busy {
+                                "Сканирую…"
+                            } else {
+                                "Анализировать"
+                            },
+                            t::BtnKind::Primary,
+                        )
+                        .clicked()
+                        {
+                            start = true;
+                        }
+                    });
+                    if busy {
+                        if t::button_colored(ui, Icon::X, "Отмена", t::BtnKind::Link, t::MUTED)
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                        ui.spinner();
+                    }
+                    if start {
+                        self.start_disk_scan();
+                    }
+                    if cancel {
+                        self.disk.cancel.store(true, Ordering::SeqCst);
+                    }
+                });
+            });
+            if busy {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Сканирую… {} просмотрено",
+                        t::fmt_bytes(scanned_now)
+                    ))
+                    .size(11.5)
+                    .color(t::MUTED),
+                );
+            }
+            ui.add_space(8.0);
+            let frac = if total > 0 {
+                used as f32 / total as f32
+            } else {
+                0.0
+            };
+            let bar_w = ui.available_width();
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 14.0), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, Rounding::same(7.0), t::STROKE);
+            let mut fill = rect;
+            fill.set_width(rect.width() * frac.clamp(0.0, 1.0));
+            p.rect_filled(fill, Rounding::same(7.0), t::ACCENT);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Занято {} из {}",
+                        t::fmt_bytes(used),
+                        t::fmt_bytes(total)
+                    ))
+                    .size(11.5)
+                    .color(t::TEXT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "Свободно {}",
+                            t::fmt_bytes(total.saturating_sub(used))
+                        ))
+                        .size(11.5)
+                        .color(t::GREEN),
+                    );
+                });
+            });
+        });
+
+        ui.add_space(6.0);
+        if let Some(slices) = self.disk.slices.clone() {
+            let colors = [t::ACCENT, t::BLUE, t::GREEN, t::PURPLE, t::YELLOW, t::RED];
+            let sum: u64 = slices.iter().map(|s| s.bytes).sum();
+            t::card().show(ui, |ui| {
+                t::heading_icon(
+                    ui,
+                    Icon::Bars,
+                    "Крупнейшие папки",
+                    &format!("Просканировано {}", t::fmt_bytes(sum)),
+                );
+                ui.add_space(6.0);
+                // stacked composition bar
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(rect, Rounding::same(8.0), t::STROKE);
+                let denom = used.max(1) as f32;
+                let mut x = rect.left();
+                for (i, s) in slices.iter().enumerate() {
+                    let w = rect.width() * (s.bytes as f32 / denom);
+                    if w > 0.5 {
+                        p.rect_filled(
+                            egui::Rect::from_min_size(
+                                egui::pos2(x, rect.top()),
+                                Vec2::new(w, rect.height()),
+                            ),
+                            Rounding::same(2.0),
+                            colors[i % colors.len()],
+                        );
+                    }
+                    x += w;
+                }
+                ui.add_space(8.0);
+                let max = slices.iter().map(|s| s.bytes).max().unwrap_or(1).max(1);
+                let mut reveal: Option<PathBuf> = None;
+                for (i, s) in slices.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            dot.shrink(2.0),
+                            Rounding::same(3.0),
+                            colors[i % colors.len()],
+                        );
+                        ui.label(RichText::new(&s.label).size(12.5).color(t::TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if t::button_colored(
+                                ui,
+                                Icon::Folder,
+                                "Открыть",
+                                t::BtnKind::Link,
+                                t::MUTED,
+                            )
+                            .clicked()
+                            {
+                                reveal = Some(s.path.clone());
+                            }
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!("{:.0}%", s.bytes as f32 / denom * 100.0))
+                                    .size(11.0)
+                                    .color(t::MUTED),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(t::fmt_bytes(s.bytes))
+                                    .size(12.0)
+                                    .color(t::TEXT),
+                            );
+                        });
+                    });
+                    let w = ui.available_width() * (s.bytes as f32 / max as f32);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(w, 4.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(r, Rounding::same(2.0), colors[i % colors.len()]);
+                    ui.add_space(4.0);
+                }
+                if used > sum {
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            dot.shrink(2.0),
+                            Rounding::same(3.0),
+                            t::STROKE_HI,
+                        );
+                        ui.label(
+                            RichText::new("Прочее (pagefile, системные файлы, скрытые папки)")
+                                .size(11.5)
+                                .color(t::MUTED),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(t::fmt_bytes(used - sum))
+                                    .size(12.0)
+                                    .color(t::MUTED),
+                            );
+                        });
+                    });
+                }
+                if let Some(p) = reveal {
+                    let _ = std::process::Command::new("explorer").arg(p).spawn();
+                }
+            });
+        } else if !busy {
+            t::card().show(ui, |ui| {
+                t::empty_state(
+                    ui,
+                    Icon::Disk,
+                    "Пока не анализировали",
+                    "Нажмите «Анализировать» — покажем, какие папки занимают место",
+                );
+            });
+        }
+    }
+
+    fn programs_page(&mut self, ui: &mut egui::Ui) {
+        if self.programs.apps.is_none() {
+            self.programs.apps = Some(uninstaller::list_apps());
+        }
+        let apps = self.programs.apps.take().unwrap_or_default();
+        let total = apps.len();
+        let q = self.programs.filter.trim().to_lowercase();
+        let filtered: Vec<&InstalledApp> = apps
+            .iter()
+            .filter(|a| {
+                q.is_empty()
+                    || a.name.to_lowercase().contains(&q)
+                    || a.publisher.to_lowercase().contains(&q)
+            })
+            .collect();
+        let mut refresh = false;
+        let mut action: Option<(String, bool)> = None;
+
+        t::card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                t::heading_icon(
+                    ui,
+                    Icon::Package,
+                    "Установленные программы",
+                    &format!("{total} шт · штатный деинсталлятор Windows"),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if t::button(ui, Icon::Refresh, "Обновить", t::BtnKind::Ghost).clicked()
+                    {
+                        refresh = true;
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.programs.filter)
+                        .hint_text("Поиск по названию или издателю…")
+                        .desired_width(300.0),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    t::pill(ui, &format!("{} найдено", filtered.len()), t::BLUE);
+                });
+            });
+            ui.add_space(4.0);
+            t::divider(ui);
+
+            if apps.is_empty() {
+                t::empty_state(
+                    ui,
+                    Icon::Package,
+                    "Список пуст",
+                    "Не удалось прочитать реестр установленных программ",
+                );
+            }
+
+            ScrollArea::vertical()
+                .max_height(520.0)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for a in filtered.iter().take(200) {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(&a.name).size(13.0).color(t::TEXT));
+                                let mut meta: Vec<String> = Vec::new();
+                                if !a.version.is_empty() {
+                                    meta.push(a.version.clone());
+                                }
+                                if !a.publisher.is_empty() {
+                                    meta.push(a.publisher.clone());
+                                }
+                                if let Some(d) = &a.install_date {
+                                    if d.len() == 8 {
+                                        meta.push(format!(
+                                            "{}.{}.{}",
+                                            &d[0..4],
+                                            &d[4..6],
+                                            &d[6..8]
+                                        ));
+                                    }
+                                }
+                                ui.label(
+                                    RichText::new(truncate(&meta.join(" · "), 70))
+                                        .size(10.5)
+                                        .color(t::FAINT),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if a.uninstall_string.is_some() {
+                                    if t::button_colored(
+                                        ui,
+                                        Icon::Trash,
+                                        "Удалить",
+                                        t::BtnKind::Link,
+                                        t::RED,
+                                    )
+                                    .clicked()
+                                    {
+                                        match uninstaller::run_uninstall(a) {
+                                            Ok(_) => {
+                                                action = Some((
+                                                    format!("Запущен деинсталлятор «{}»", a.name),
+                                                    true,
+                                                ))
+                                            }
+                                            Err(e) => action = Some((e, false)),
+                                        }
+                                    }
+                                }
+                                if a.install_location.is_some()
+                                    && t::button_colored(
+                                        ui,
+                                        Icon::Folder,
+                                        "Папка",
+                                        t::BtnKind::Link,
+                                        t::MUTED,
+                                    )
+                                    .clicked()
+                                {
+                                    uninstaller::open_location(a);
+                                }
+                                if let Some(sz) = a.size_bytes {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(t::fmt_bytes(sz)).size(11.0).color(t::MUTED),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                let color = if a.scope == "HKCU" { t::BLUE } else { t::MUTED };
+                                t::pill(ui, &a.scope, color);
+                            });
+                        });
+                        t::divider(ui);
+                    }
+                });
+        });
+
+        self.programs.apps = Some(if refresh {
+            uninstaller::list_apps()
+        } else {
+            apps
+        });
+        if let Some((msg, ok)) = action {
+            self.notify(msg, ok);
+        }
     }
 
     // ---------------- threads / notifications ----------------
@@ -1330,6 +1899,19 @@ impl TuneForgeApp {
             self.files.job = None;
             self.files.rx = None;
             self.files.cancel.store(false, Ordering::SeqCst);
+        }
+
+        // disk channel
+        let mut dres = None;
+        if let Some(rx) = &self.disk.rx {
+            if let Ok(v) = rx.try_recv() {
+                dres = Some(v);
+            }
+        }
+        if let Some(v) = dres {
+            self.disk.slices = Some(v);
+            self.disk.busy = false;
+            self.disk.rx = None;
         }
 
         // ram channel

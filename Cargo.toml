@@ -1,6 +1,6 @@
 [package]
 name = "tuneforge"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "TuneForge — a fast, beautiful PC optimizer written in Rust"
 license = "MIT"
@@ -15,6 +15,9 @@ blake3 = "1"
 trash = "5"
 winreg = "0.52"
 dirs = "5"
+
+[build-dependencies]
+winresource = "0.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

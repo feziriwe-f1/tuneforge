@@ -20,6 +20,7 @@ pub const BLUE: Color32 = Color32::from_rgb(0x4D, 0xA3, 0xFF);
 pub const GREEN: Color32 = Color32::from_rgb(0x3D, 0xD6, 0x8C);
 pub const RED: Color32 = Color32::from_rgb(0xFF, 0x5D, 0x5D);
 pub const YELLOW: Color32 = Color32::from_rgb(0xFF, 0xC4, 0x4D);
+pub const PURPLE: Color32 = Color32::from_rgb(0xA7, 0x8B, 0xFA);
 const ON_ACCENT: Color32 = Color32::from_rgb(0x18, 0x0E, 0x05);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,6 +121,53 @@ pub fn heading(ui: &mut Ui, title: &str, subtitle: &str) {
     if !subtitle.is_empty() {
         ui.label(egui::RichText::new(subtitle).size(12.5).color(MUTED));
     }
+}
+
+/// Section title with a vector icon + muted subtitle.
+pub fn heading_icon(ui: &mut Ui, icon: Icon, title: &str, subtitle: &str) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+        icons::paint(ui.painter(), rect, icon, ACCENT);
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(title).font(bold(17.0)).color(TEXT));
+            if !subtitle.is_empty() {
+                ui.label(egui::RichText::new(subtitle).size(12.5).color(MUTED));
+            }
+        });
+    });
+}
+
+/// Friendly placeholder for empty lists.
+pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, hint: &str) {
+    ui.add_space(24.0);
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 44.0), Sense::hover());
+    icons::paint(
+        ui.painter(),
+        egui::Rect::from_center_size(rect.center(), Vec2::splat(34.0)),
+        icon,
+        FAINT,
+    );
+    ui.add_space(4.0);
+    ui.vertical_centered(|ui| {
+        ui.label(egui::RichText::new(title).font(bold(14.5)).color(TEXT));
+        ui.label(egui::RichText::new(hint).size(11.5).color(MUTED));
+    });
+    ui.add_space(24.0);
+}
+
+/// Card frame that highlights its border when `selected`.
+pub fn card_selectable(selected: bool) -> Frame {
+    let stroke = if selected {
+        Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.55))
+    } else {
+        Stroke::new(1.0_f32, STROKE)
+    };
+    Frame::none()
+        .fill(CARD)
+        .stroke(stroke)
+        .rounding(Rounding::same(16.0))
+        .inner_margin(Margin::symmetric(18.0, 16.0))
 }
 
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) {

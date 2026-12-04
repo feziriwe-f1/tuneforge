@@ -25,6 +25,7 @@ pub enum Icon {
     Package,
     Gear,
     Shield,
+    Disk,
 }
 
 fn pt(r: Rect, x: f32, y: f32) -> Pos2 {
@@ -340,5 +341,29 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             s,
             true,
         ),
+        Icon::Disk => {
+            let top = pt(r, 0.5, 0.22);
+            painter.add(Shape::line(
+                (0..=32)
+                    .map(|i| {
+                        let a = i as f32 / 32.0 * std::f32::consts::TAU;
+                        top + Vec2::new(a.cos() * 0.34 * r.width(), a.sin() * 0.11 * r.height())
+                    })
+                    .collect::<Vec<Pos2>>(),
+                s,
+            ));
+            line(painter, pt(r, 0.16, 0.22), pt(r, 0.16, 0.74), s);
+            line(painter, pt(r, 0.84, 0.22), pt(r, 0.84, 0.74), s);
+            let bottom = pt(r, 0.5, 0.74);
+            painter.add(Shape::line(
+                (0..=16)
+                    .map(|i| {
+                        let a = i as f32 / 16.0 * std::f32::consts::PI;
+                        bottom + Vec2::new(a.cos() * 0.34 * r.width(), a.sin() * 0.11 * r.height())
+                    })
+                    .collect::<Vec<Pos2>>(),
+                s,
+            ));
+        }
     }
 }
