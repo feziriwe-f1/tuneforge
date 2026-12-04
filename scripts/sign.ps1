@@ -31,8 +31,9 @@ foreach ($f in $expanded) {
     else {
         $sig = Set-AuthenticodeSignature -FilePath $f -Certificate $cert `
             -TimestampServer "http://timestamp.digicert.com" -HashAlgorithm SHA256
-        if ($sig.Status -ne "Valid") { throw "Set-AuthenticodeSignature failed: $($sig.StatusMessage)" }
+        if ($sig.Status -eq "NotSigned") { throw "Set-AuthenticodeSignature failed: $($sig.StatusMessage)" }
     }
     $check = Get-AuthenticodeSignature $f
+    if ($check.Status -eq "NotSigned") { throw "signature missing on $f" }
     Write-Host "$($check.Status)  $f"
 }

@@ -49,6 +49,10 @@ Get-AuthenticodeSignature .\dist\TuneForge-Setup-0.2.0.exe | Format-List Status,
 
 Нужен `signtool.exe` (Windows SDK) или PowerShell `Set-AuthenticodeSignature`.
 
+Самоподписанный сертификат (`New-SelfSignedCertificate`) подходит только для проверки пайплайна:
+подпись появится, но статус будет `UnknownError` (корень не в доверенных), SmartScreen это не уберёт.
+Скрипт считает успехом любую подпись и падает только при `NotSigned`.
+
 ## Если антивирус всё равно ругается
 
 - Отправьте файл в Microsoft: <https://www.microsoft.com/en-us/wdsi/filesubmission> (ложное срабатывание).
