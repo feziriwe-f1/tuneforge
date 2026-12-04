@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::bigfiles::{self, BigFile, DupGroup};
 use crate::cleaner::{self, Category, CleanReport, ScanResult};
+use crate::icons::{self, Icon};
 use crate::startup::{self, StartupEntry};
 use crate::sys::{self, Monitor};
 use crate::theme as t;
@@ -26,14 +27,14 @@ enum Page {
 }
 
 impl Page {
-    fn icon(self) -> &'static str {
+    fn icon(self) -> Icon {
         match self {
-            Page::Dashboard => "◉",
-            Page::Cleanup => "✦",
-            Page::Files => "▤",
-            Page::Startup => "⚡",
-            Page::Processes => "▦",
-            Page::About => "ⓘ",
+            Page::Dashboard => Icon::Gauge,
+            Page::Cleanup => Icon::Sparkles,
+            Page::Files => Icon::Folder,
+            Page::Startup => Icon::Bolt,
+            Page::Processes => Icon::Bars,
+            Page::About => Icon::Info,
         }
     }
     fn label(self) -> &'static str {
@@ -250,7 +251,7 @@ impl TuneForgeApp {
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("v0.1.0 · MIT License")
+                RichText::new("v0.1.1 · MIT License")
                     .size(10.0)
                     .color(t::FAINT),
             );
@@ -263,30 +264,24 @@ impl TuneForgeApp {
             t::divider(ui);
             ui.add_space(10.0);
             let boosting = self.ram_rx.is_some();
-            let label = if boosting {
-                "Оптимизация…"
-            } else {
-                "⚡  Ускорить RAM"
-            };
-            let w = ui.available_width();
-            let btn = egui::Button::new(RichText::new(label).size(12.5).color(t::TEXT))
-                .fill(t::CARD)
-                .stroke(Stroke::new(1.0_f32, t::STROKE_HI))
-                .rounding(Rounding::same(10.0))
-                .min_size(Vec2::new(w, 34.0));
-            if ui.add_enabled(!boosting, btn).clicked() {
+            let mut clicked = false;
+            ui.add_enabled_ui(!boosting, |ui| {
+                let label = if boosting {
+                    "Оптимизация…"
+                } else {
+                    "Ускорить RAM"
+                };
+                if t::button_wide(ui, Icon::Bolt, label, t::BtnKind::Ghost).clicked() {
+                    clicked = true;
+                }
+            });
+            if clicked {
                 self.boost_ram();
             }
         });
     }
 
     fn central(&mut self, ui: &mut egui::Ui) {
-        let rect = ui.max_rect();
-        ui.painter().circle_filled(
-            rect.right_top() + Vec2::new(-40.0, 30.0),
-            260.0,
-            Color32::from_rgba_unmultiplied(0xFF, 0x8A, 0x3D, 7),
-        );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
@@ -386,34 +381,40 @@ impl TuneForgeApp {
                 ui.add_space(8.0);
 
                 let boosting = self.ram_rx.is_some();
-                let w = ui.available_width();
-                let btn = egui::Button::new(
-                    RichText::new(if boosting {
+                let mut boost_clicked = false;
+                ui.add_enabled_ui(!boosting, |ui| {
+                    let label = if boosting {
                         "Оптимизирую…"
                     } else {
-                        "⚡  Оптимизировать память"
-                    })
-                    .size(13.5)
-                    .color(Color32::from_rgb(0x14, 0x0C, 0x05)),
-                )
-                .fill(t::ACCENT)
-                .stroke(Stroke::NONE)
-                .rounding(Rounding::same(10.0))
-                .min_size(Vec2::new(w, 40.0));
-                if ui.add_enabled(!boosting, btn).clicked() {
+                        "Оптимизировать память"
+                    };
+                    if t::button_wide(ui, Icon::Bolt, label, t::BtnKind::Primary).clicked() {
+                        boost_clicked = true;
+                    }
+                });
+                if boost_clicked {
                     self.boost_ram();
                 }
                 ui.add_space(6.0);
-                if t::ghost_button(ui, "✦  Очистить диск от мусора").clicked()
+                if t::button_wide(
+                    ui,
+                    Icon::Sparkles,
+                    "Очистить диск от мусора",
+                    t::BtnKind::Ghost,
+                )
+                .clicked()
                 {
                     self.page = Page::Cleanup;
                 }
                 ui.add_space(6.0);
-                if t::ghost_button(ui, "▤  Найти крупные файлы").clicked() {
+                if t::button_wide(ui, Icon::Folder, "Найти крупные файлы", t::BtnKind::Ghost)
+                    .clicked()
+                {
                     self.page = Page::Files;
                 }
                 ui.add_space(6.0);
-                if t::ghost_button(ui, "⚡  Проверить автозагрузку").clicked()
+                if t::button_wide(ui, Icon::Bolt, "Проверить автозагрузку", t::BtnKind::Ghost)
+                    .clicked()
                 {
                     self.page = Page::Startup;
                 }
@@ -606,14 +607,13 @@ impl TuneForgeApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let can_clean = !scanning && !cleaning && selected_bytes > 0;
                     let label = if cleaning { "Очищаю…" } else { "Очистить выбранное" };
-                    let btn = egui::Button::new(
-                        RichText::new(label).size(13.5).color(Color32::from_rgb(0x14, 0x0C, 0x05)),
-                    )
-                    .fill(if can_clean { t::ACCENT } else { t::STROKE_HI })
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(10.0))
-                    .min_size(Vec2::new(190.0, 40.0));
-                    if ui.add_enabled(can_clean, btn).clicked() {
+                    let mut clean_clicked = false;
+                    ui.add_enabled_ui(can_clean, |ui| {
+                        if t::button(ui, Icon::Trash, label, t::BtnKind::Primary).clicked() {
+                            clean_clicked = true;
+                        }
+                    });
+                    if clean_clicked {
                         self.start_clean();
                     }
                     ui.add_space(6.0);
@@ -621,7 +621,9 @@ impl TuneForgeApp {
                         let can = !scanning && !cleaning;
                         let mut clicked = false;
                         ui.add_enabled_ui(can, |ui| {
-                            if t::ghost_button(ui, "↻ Пересканировать").clicked() {
+                            if t::button(ui, Icon::Refresh, "Пересканировать", t::BtnKind::Ghost)
+                                .clicked()
+                            {
                                 clicked = true;
                             }
                         });
@@ -695,6 +697,8 @@ impl TuneForgeApp {
                         self.clean.selected.remove(cat.id);
                     }
                 }
+                let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+                icons::paint(ui.painter(), icon_rect, cat_icon(cat.id), t::MUTED);
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(cat.title).size(13.5).color(t::TEXT));
@@ -766,30 +770,27 @@ impl TuneForgeApp {
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let btn = egui::Button::new(
-                        RichText::new("Найти дубликаты").size(13.0).color(t::TEXT),
-                    )
-                    .fill(t::CARD_HI)
-                    .stroke(Stroke::new(1.0_f32, t::STROKE_HI))
-                    .rounding(Rounding::same(10.0))
-                    .min_size(Vec2::new(160.0, 36.0));
-                    if ui.add_enabled(!job_active, btn).clicked() {
-                        self.files.dups = None;
-                        self.start_files_scan(true);
-                    }
-                    ui.add_space(6.0);
-                    let btn2 = egui::Button::new(
-                        RichText::new("Найти крупные файлы")
-                            .size(13.0)
-                            .color(Color32::from_rgb(0x14, 0x0C, 0x05)),
-                    )
-                    .fill(t::ACCENT)
-                    .stroke(Stroke::NONE)
-                    .rounding(Rounding::same(10.0))
-                    .min_size(Vec2::new(190.0, 36.0));
-                    if ui.add_enabled(!job_active, btn2).clicked() {
+                    let mut dup_clicked = false;
+                    let mut big_clicked = false;
+                    ui.add_enabled_ui(!job_active, |ui| {
+                        if t::button(ui, Icon::Copy, "Найти дубликаты", t::BtnKind::Ghost).clicked()
+                        {
+                            dup_clicked = true;
+                        }
+                        ui.add_space(6.0);
+                        if t::button(ui, Icon::Search, "Найти крупные файлы", t::BtnKind::Primary)
+                            .clicked()
+                        {
+                            big_clicked = true;
+                        }
+                    });
+                    if big_clicked {
                         self.files.big = None;
                         self.start_files_scan(false);
+                    }
+                    if dup_clicked {
+                        self.files.dups = None;
+                        self.start_files_scan(true);
                     }
                 });
             });
@@ -823,7 +824,9 @@ impl TuneForgeApp {
                         &format!("Суммарно {}", t::fmt_bytes(total)),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.link("Скрыть").clicked() {
+                        if t::button_colored(ui, Icon::X, "Скрыть", t::BtnKind::Link, t::MUTED)
+                            .clicked()
+                        {
                             self.files.big = None;
                         }
                     });
@@ -850,15 +853,14 @@ impl TuneForgeApp {
                             .color(t::FAINT),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Показать").size(11.0).color(t::BLUE),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
+                            if t::button_colored(
+                                ui,
+                                Icon::Link,
+                                "Показать",
+                                t::BtnKind::Link,
+                                t::BLUE,
+                            )
+                            .clicked()
                             {
                                 reveal = Some(f.path.clone());
                             }
@@ -892,7 +894,9 @@ impl TuneForgeApp {
                         &format!("Можно освободить {}", t::fmt_bytes(waste)),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.link("Скрыть").clicked() {
+                        if t::button_colored(ui, Icon::X, "Скрыть", t::BtnKind::Link, t::MUTED)
+                            .clicked()
+                        {
                             self.files.dups = None;
                         }
                     });
@@ -930,17 +934,10 @@ impl TuneForgeApp {
                             } else {
                                 "В корзину"
                             };
-                            let btn = egui::Button::new(
-                                RichText::new(label).size(11.0).color(if confirm {
-                                    t::RED
-                                } else {
-                                    t::MUTED
-                                }),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::new(1.0_f32, t::STROKE_HI))
-                            .rounding(Rounding::same(8.0));
-                            if ui.add(btn).clicked() {
+                            let tint = if confirm { t::RED } else { t::MUTED };
+                            if t::button_colored(ui, Icon::Trash, label, t::BtnKind::Link, tint)
+                                .clicked()
+                            {
                                 if confirm {
                                     delete_group = Some((gi, g.paths.clone()));
                                 } else {
@@ -1006,7 +1003,8 @@ impl TuneForgeApp {
                     "Отключение сохраняет запись — можно включить обратно",
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if t::ghost_button(ui, "↻ Обновить").clicked() {
+                    if t::button(ui, Icon::Refresh, "Обновить", t::BtnKind::Ghost).clicked()
+                    {
                         self.startup.entries = Some(startup::list());
                     }
                 });
@@ -1176,16 +1174,14 @@ impl TuneForgeApp {
                                     .color(t::FAINT),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Завершить").size(10.5).color(t::RED),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::new(1.0_f32, t::STROKE))
-                                        .rounding(Rounding::same(7.0)),
-                                    )
-                                    .clicked()
+                                if t::button_colored(
+                                    ui,
+                                    Icon::X,
+                                    "Завершить",
+                                    t::BtnKind::Link,
+                                    t::RED,
+                                )
+                                .clicked()
                                 {
                                     kill = Some(p.pid);
                                 }
@@ -1233,7 +1229,7 @@ impl TuneForgeApp {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("TuneForge").font(t::bold(22.0)).color(t::TEXT));
                     ui.label(
-                        RichText::new("v0.1.0 · открытый проект · MIT License")
+                        RichText::new("v0.1.1 · открытый проект · MIT License")
                             .size(11.5)
                             .color(t::MUTED),
                     );
@@ -1259,7 +1255,7 @@ impl TuneForgeApp {
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if t::primary_button(ui, "Открыть GitHub").clicked() {
+                if t::button(ui, Icon::Link, "Открыть GitHub", t::BtnKind::Primary).clicked() {
                     open_url("https://github.com/feziriwe-f1/tuneforge");
                 }
             });
@@ -1454,6 +1450,21 @@ fn load_color(v: f32) -> Color32 {
         t::YELLOW
     } else {
         t::RED
+    }
+}
+
+/// Icon for a cleanup category card.
+fn cat_icon(id: &str) -> Icon {
+    match id {
+        "user_temp" => Icon::Folder,
+        "windows_temp" => Icon::Gear,
+        "thumb_cache" => Icon::Image,
+        "d3d_cache" => Icon::Chip,
+        "chrome_cache" | "edge_cache" => Icon::Globe,
+        "crash_dumps" => Icon::Warning,
+        "windows_update" => Icon::Download,
+        "old_installers" => Icon::Package,
+        _ => Icon::Trash,
     }
 }
 

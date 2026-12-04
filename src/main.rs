@@ -3,6 +3,7 @@
 mod app;
 mod bigfiles;
 mod cleaner;
+mod icons;
 mod startup;
 mod sys;
 mod theme;

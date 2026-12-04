@@ -1,6 +1,7 @@
 //! Visual identity: palette, fonts, custom widgets (rings, sparklines, nav).
+use crate::icons::{self, Icon};
 use egui::{
-    Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, Response,
+    pos2, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, Response,
     Rounding, Sense, Shape, Stroke, Ui, Vec2,
 };
 
@@ -19,6 +20,25 @@ pub const BLUE: Color32 = Color32::from_rgb(0x4D, 0xA3, 0xFF);
 pub const GREEN: Color32 = Color32::from_rgb(0x3D, 0xD6, 0x8C);
 pub const RED: Color32 = Color32::from_rgb(0xFF, 0x5D, 0x5D);
 pub const YELLOW: Color32 = Color32::from_rgb(0xFF, 0xC4, 0x4D);
+const ON_ACCENT: Color32 = Color32::from_rgb(0x18, 0x0E, 0x05);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BtnKind {
+    Primary,
+    Ghost,
+    Link,
+}
+
+fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgba_premultiplied(
+        f(a.r(), b.r()),
+        f(a.g(), b.g()),
+        f(a.b(), b.b()),
+        f(a.a(), b.a()),
+    )
+}
 
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -121,27 +141,134 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
         .galley(rect.center() - galley.size() / 2.0, galley, color);
 }
 
-/// Accent primary button.
-pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(
-        egui::RichText::new(label)
-            .size(13.5)
-            .color(Color32::from_rgb(0x14, 0x0C, 0x05)),
-    )
-    .fill(ACCENT)
-    .stroke(Stroke::NONE)
-    .rounding(Rounding::same(10.0))
-    .min_size(Vec2::new(0.0, 36.0));
-    ui.add(btn)
+/// Custom button with a vector icon. Auto width, or full width when `wide`.
+pub fn button(ui: &mut Ui, icon: Icon, label: &str, kind: BtnKind) -> Response {
+    button_impl(ui, icon, label, kind, false, None)
 }
 
-pub fn ghost_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(egui::RichText::new(label).size(13.0).color(TEXT))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0_f32, STROKE_HI))
-        .rounding(Rounding::same(10.0))
-        .min_size(Vec2::new(0.0, 34.0));
-    ui.add(btn)
+pub fn button_colored(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    kind: BtnKind,
+    color: Color32,
+) -> Response {
+    button_impl(ui, icon, label, kind, false, Some(color))
+}
+
+pub fn button_wide(ui: &mut Ui, icon: Icon, label: &str, kind: BtnKind) -> Response {
+    button_impl(ui, icon, label, kind, true, None)
+}
+
+fn button_impl(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    kind: BtnKind,
+    wide: bool,
+    tint: Option<Color32>,
+) -> Response {
+    let enabled = ui.is_enabled();
+    let link = kind == BtnKind::Link;
+    let font_size = if link { 11.8 } else { 13.0 };
+    let text_color = match kind {
+        BtnKind::Primary => {
+            if enabled {
+                ON_ACCENT
+            } else {
+                FAINT
+            }
+        }
+        BtnKind::Ghost => {
+            if enabled {
+                TEXT
+            } else {
+                FAINT
+            }
+        }
+        BtnKind::Link => tint.unwrap_or(BLUE),
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        FontId::proportional(font_size),
+        text_color,
+    );
+
+    let icon_size = if link { 14.0 } else { 16.0 };
+    let gap = 8.0;
+    let pad_x = if link { 6.0 } else { 18.0 };
+    let content = icon_size + gap + galley.size().x;
+    let height = if link { 24.0 } else { 38.0 };
+    let width = if wide {
+        ui.available_width()
+    } else {
+        (content + pad_x * 2.0).min(ui.available_width())
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let hover = ui.ctx().animate_bool(resp.id, resp.hovered());
+    let p = ui.painter();
+
+    match kind {
+        BtnKind::Primary => {
+            let fill = if enabled {
+                lerp(ACCENT, Color32::WHITE, 0.10 * hover)
+            } else {
+                STROKE
+            };
+            p.rect_filled(rect, Rounding::same(10.0), fill);
+        }
+        BtnKind::Ghost => {
+            if hover > 0.0 && enabled {
+                p.rect_filled(rect, Rounding::same(10.0), lerp(CARD, CARD_HI, hover));
+            }
+            p.rect_stroke(
+                rect,
+                Rounding::same(10.0),
+                Stroke::new(1.0_f32, lerp(STROKE, STROKE_HI, hover)),
+            );
+        }
+        BtnKind::Link => {
+            if hover > 0.0 && enabled {
+                p.rect_filled(
+                    rect,
+                    Rounding::same(7.0),
+                    Color32::from_white_alpha((16.0 * hover) as u8),
+                );
+            }
+        }
+    }
+
+    let fg = if !enabled {
+        FAINT
+    } else if let Some(c) = tint {
+        c
+    } else if link {
+        BLUE
+    } else {
+        MUTED
+    };
+    let start_x = if wide {
+        rect.center().x - content / 2.0
+    } else {
+        rect.left() + pad_x
+    };
+    let icon_center = pos2(start_x + icon_size / 2.0, rect.center().y);
+    icons::paint(
+        p,
+        egui::Rect::from_center_size(icon_center, Vec2::splat(icon_size)),
+        icon,
+        fg,
+    );
+    p.galley(
+        pos2(
+            start_x + icon_size + gap,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        text_color,
+    );
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Circular gauge. Returns the response of the allocated area.
@@ -235,8 +362,8 @@ pub fn sparkline(ui: &mut Ui, size: Vec2, data: &[f32], color: Color32) {
     p.add(Shape::line(pts, Stroke::new(1.6_f32, color)));
 }
 
-/// Sidebar item: icon + label, pill background when selected / hovered.
-pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response {
+/// Sidebar item: vector icon + label, pill background when selected / hovered.
+pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Response {
     let height = 40.0;
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
@@ -265,15 +392,15 @@ pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Respons
     } else {
         MUTED
     };
-    p.text(
-        rect.left_center() + Vec2::new(15.0, 0.0),
-        Align2::LEFT_CENTER,
+    let icon_center = rect.left_center() + Vec2::new(23.0, 0.0);
+    icons::paint(
+        p,
+        egui::Rect::from_center_size(icon_center, Vec2::splat(17.0)),
         icon,
-        FontId::proportional(15.0),
         fg,
     );
     p.text(
-        rect.left_center() + Vec2::new(41.0, 0.0),
+        rect.left_center() + Vec2::new(42.0, 0.0),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.5),
