@@ -337,10 +337,9 @@ pub fn ring(
     value: &str,
 ) -> Response {
     let frac = frac.clamp(0.0, 1.0);
-    let size = Vec2::new(diameter, diameter + 26.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(diameter, diameter), Sense::hover());
     let p = ui.painter();
-    let center = rect.center_top() + Vec2::new(diameter / 2.0, diameter / 2.0);
+    let center = rect.center();
     let r = diameter / 2.0 - 6.0;
 
     p.circle_stroke(center, r, Stroke::new(9.0_f32, STROKE));
@@ -363,28 +362,28 @@ pub fn ring(
         p.add(Shape::line(pts, Stroke::new(9.0_f32, color)));
     }
 
-    p.text(
-        center,
-        Align2::CENTER_CENTER,
-        value,
-        bold((diameter * 0.24).clamp(15.0, 24.0)),
+    // Value, centered by its actual galley box (digits have no descenders,
+    // so Align2::CENTER_CENTER would sit slightly low).
+    let font = bold((diameter * 0.24).clamp(15.0, 24.0));
+    let galley = p.layout_no_wrap(value.to_owned(), font, TEXT);
+    // Slight optical lift: digits have no descenders, so the ink box sits
+    // a little below the layout box centre.
+    let lift = (diameter * 0.02).min(2.5);
+    p.galley(
+        center - galley.size() / 2.0 - Vec2::new(0.0, lift),
+        galley,
         TEXT,
     );
-    p.text(
-        center + Vec2::new(0.0, diameter * 0.20),
-        Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(11.5),
-        MUTED,
-    );
-    // top label under the ring
-    p.text(
-        rect.center_bottom() - Vec2::new(0.0, 6.0),
-        Align2::CENTER_BOTTOM,
-        "",
-        egui::FontId::proportional(10.0),
-        FAINT,
-    );
+
+    if !label.is_empty() {
+        p.text(
+            center + Vec2::new(0.0, diameter * 0.22),
+            Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(11.5),
+            MUTED,
+        );
+    }
     resp
 }
 

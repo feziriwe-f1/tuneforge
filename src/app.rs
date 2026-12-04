@@ -304,7 +304,7 @@ impl TuneForgeApp {
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("v0.3.0 · MIT License")
+                RichText::new("v0.3.1 · MIT License")
                     .size(10.0)
                     .color(t::FAINT),
             );
@@ -1278,7 +1278,7 @@ impl TuneForgeApp {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("TuneForge").font(t::bold(22.0)).color(t::TEXT));
                     ui.label(
-                        RichText::new("v0.3.0 · открытый проект · MIT License")
+                        RichText::new("v0.3.1 · открытый проект · MIT License")
                             .size(11.5)
                             .color(t::MUTED),
                     );
