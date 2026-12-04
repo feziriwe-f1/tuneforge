@@ -1,0 +1,15 @@
+# Rust build output
+/target/
+*.pdb
+
+# Binaries (keep release artifacts under dist/ if ever added)
+*.exe
+!/dist/*.exe
+!/dist/**/*.exe
+
+# Editors
+.vscode/
+.idea/
+
+# Logs
+*.log
