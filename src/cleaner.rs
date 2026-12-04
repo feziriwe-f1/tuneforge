@@ -86,10 +86,9 @@ impl Filter {
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with("thumbcache_") && n.ends_with(".db")),
             Filter::OldInstallers => {
-                let installer = path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("msi"));
+                let installer = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("msi")
+                });
                 if !installer {
                     return false;
                 }
@@ -127,7 +126,10 @@ pub fn categories() -> Vec<Category> {
 
     let mut thumbs = Vec::new();
     if let Some(la) = &local {
-        push_dir(&mut thumbs, la.join("Microsoft").join("Windows").join("Explorer"));
+        push_dir(
+            &mut thumbs,
+            la.join("Microsoft").join("Windows").join("Explorer"),
+        );
     }
 
     let mut d3d = Vec::new();
@@ -137,12 +139,26 @@ pub fn categories() -> Vec<Category> {
 
     let chrome = local
         .as_ref()
-        .map(|la| chromium_caches(la.join("Google").join("Chrome").join("User Data").join("Default")))
+        .map(|la| {
+            chromium_caches(
+                la.join("Google")
+                    .join("Chrome")
+                    .join("User Data")
+                    .join("Default"),
+            )
+        })
         .unwrap_or_default();
 
     let edge = local
         .as_ref()
-        .map(|la| chromium_caches(la.join("Microsoft").join("Edge").join("User Data").join("Default")))
+        .map(|la| {
+            chromium_caches(
+                la.join("Microsoft")
+                    .join("Edge")
+                    .join("User Data")
+                    .join("Default"),
+            )
+        })
         .unwrap_or_default();
 
     let mut dumps = Vec::new();
@@ -151,7 +167,10 @@ pub fn categories() -> Vec<Category> {
     }
 
     let mut updates = Vec::new();
-    push_dir(&mut updates, win.join("SoftwareDistribution").join("Download"));
+    push_dir(
+        &mut updates,
+        win.join("SoftwareDistribution").join("Download"),
+    );
 
     let mut installers = Vec::new();
     if let Some(home) = env_path("USERPROFILE").or_else(dirs::home_dir) {
@@ -316,6 +335,7 @@ pub fn clean_category(cat: &Category) -> CleanReport {
 
 fn push_error(rep: &mut CleanReport, path: &Path, err: &dyn std::fmt::Display) {
     if rep.error_sample.len() < MAX_ERROR_SAMPLES {
-        rep.error_sample.push(format!("{}: {}", path.display(), err));
+        rep.error_sample
+            .push(format!("{}: {}", path.display(), err));
     }
 }

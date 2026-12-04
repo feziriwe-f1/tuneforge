@@ -12,7 +12,7 @@
 use std::io;
 
 use winreg::enums::{
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ, RegType,
+    RegType, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_EXPAND_SZ, REG_SZ,
 };
 use winreg::{RegKey, RegValue};
 
@@ -185,7 +185,10 @@ pub fn disable(entry: &StartupEntry) -> Result<(), String> {
         return Ok(()); // already disabled — idempotent
     }
     if entry.location != LOC_HKCU {
-        return Err(format!("Неизвестное расположение записи: {}", entry.location));
+        return Err(format!(
+            "Неизвестное расположение записи: {}",
+            entry.location
+        ));
     }
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
@@ -261,7 +264,10 @@ pub fn enable(entry: &StartupEntry) -> Result<(), String> {
         return Ok(()); // already enabled — idempotent
     }
     if entry.location != LOC_DISABLED {
-        return Err(format!("Неизвестное расположение записи: {}", entry.location));
+        return Err(format!(
+            "Неизвестное расположение записи: {}",
+            entry.location
+        ));
     }
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);

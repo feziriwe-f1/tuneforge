@@ -275,11 +275,8 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     fn temp_root(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "tuneforge_test_{}_{}",
-            tag,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("tuneforge_test_{}_{}", tag, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).unwrap();
         dir
@@ -332,8 +329,10 @@ mod tests {
         }
         let cancel = AtomicBool::new(true);
         let files = scan_big_files(&[dir.clone()], 100 * 1024, &cancel, &|_| {});
-        assert!(files.len() < 20, "cancelled scan must not return everything");
+        assert!(
+            files.len() < 20,
+            "cancelled scan must not return everything"
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
-

@@ -184,7 +184,8 @@ impl TuneForgeApp {
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-            ui.painter().rect_filled(rect, Rounding::same(10.0), t::ACCENT);
+            ui.painter()
+                .rect_filled(rect, Rounding::same(10.0), t::ACCENT);
             ui.painter().text(
                 rect.center(),
                 Align2::CENTER_CENTER,
@@ -195,8 +196,16 @@ impl TuneForgeApp {
             ui.add_space(2.0);
             ui.vertical(|ui| {
                 ui.add_space(2.0);
-                ui.label(RichText::new("TuneForge").font(t::bold(16.5)).color(t::TEXT));
-                ui.label(RichText::new("PC Optimizer · Rust").size(10.0).color(t::MUTED));
+                ui.label(
+                    RichText::new("TuneForge")
+                        .font(t::bold(16.5))
+                        .color(t::TEXT),
+                );
+                ui.label(
+                    RichText::new("PC Optimizer · Rust")
+                        .size(10.0)
+                        .color(t::MUTED),
+                );
             });
         });
         ui.add_space(22.0);
@@ -227,8 +236,13 @@ impl TuneForgeApp {
                 .extra_letter_spacing(1.2),
         );
         ui.add_space(6.0);
-        if t::nav_item(ui, Page::About.icon(), Page::About.label(), self.page == Page::About)
-            .clicked()
+        if t::nav_item(
+            ui,
+            Page::About.icon(),
+            Page::About.label(),
+            self.page == Page::About,
+        )
+        .clicked()
         {
             self.page = Page::About;
         }
@@ -240,16 +254,24 @@ impl TuneForgeApp {
                     .size(10.0)
                     .color(t::FAINT),
             );
-            ui.label(RichText::new("Made with Rust + egui").size(10.0).color(t::FAINT));
+            ui.label(
+                RichText::new("Made with Rust + egui")
+                    .size(10.0)
+                    .color(t::FAINT),
+            );
             ui.add_space(10.0);
             t::divider(ui);
             ui.add_space(10.0);
             let boosting = self.ram_rx.is_some();
-            let label = if boosting { "Оптимизация…" } else { "⚡  Ускорить RAM" };
+            let label = if boosting {
+                "Оптимизация…"
+            } else {
+                "⚡  Ускорить RAM"
+            };
             let w = ui.available_width();
             let btn = egui::Button::new(RichText::new(label).size(12.5).color(t::TEXT))
                 .fill(t::CARD)
-                .stroke(Stroke::new(1.0, t::STROKE_HI))
+                .stroke(Stroke::new(1.0_f32, t::STROKE_HI))
                 .rounding(Rounding::same(10.0))
                 .min_size(Vec2::new(w, 34.0));
             if ui.add_enabled(!boosting, btn).clicked() {
@@ -273,7 +295,11 @@ impl TuneForgeApp {
                         .font(t::bold(23.0))
                         .color(t::TEXT),
                 );
-                ui.label(RichText::new(self.page.subtitle()).size(12.0).color(t::MUTED));
+                ui.label(
+                    RichText::new(self.page.subtitle())
+                        .size(12.0)
+                        .color(t::MUTED),
+                );
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let up = self.monitor.uptime();
@@ -330,11 +356,7 @@ impl TuneForgeApp {
                 mem,
                 &mem_hist,
                 t::BLUE,
-                &format!(
-                    "{} / {}",
-                    t::fmt_bytes(mem_used),
-                    t::fmt_bytes(mem_total)
-                ),
+                &format!("{} / {}", t::fmt_bytes(mem_used), t::fmt_bytes(mem_total)),
             );
             dashboard_gauge(
                 &mut cols[2],
@@ -356,7 +378,11 @@ impl TuneForgeApp {
         ui.columns(2, |cols| {
             // quick actions
             t::card().show(&mut cols[0], |ui| {
-                t::heading(ui, "Быстрые действия", "Один клик — и система дышит свободнее");
+                t::heading(
+                    ui,
+                    "Быстрые действия",
+                    "Один клик — и система дышит свободнее",
+                );
                 ui.add_space(8.0);
 
                 let boosting = self.ram_rx.is_some();
@@ -378,7 +404,8 @@ impl TuneForgeApp {
                     self.boost_ram();
                 }
                 ui.add_space(6.0);
-                if t::ghost_button(ui, "✦  Очистить диск от мусора").clicked() {
+                if t::ghost_button(ui, "✦  Очистить диск от мусора").clicked()
+                {
                     self.page = Page::Cleanup;
                 }
                 ui.add_space(6.0);
@@ -386,14 +413,19 @@ impl TuneForgeApp {
                     self.page = Page::Files;
                 }
                 ui.add_space(6.0);
-                if t::ghost_button(ui, "⚡  Проверить автозагрузку").clicked() {
+                if t::ghost_button(ui, "⚡  Проверить автозагрузку").clicked()
+                {
                     self.page = Page::Startup;
                 }
             });
 
             // top processes
             let mut procs = self.monitor.processes();
-            procs.sort_by(|a, b| b.cpu.partial_cmp(&a.cpu).unwrap_or(std::cmp::Ordering::Equal));
+            procs.sort_by(|a, b| {
+                b.cpu
+                    .partial_cmp(&a.cpu)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
             t::card().show(&mut cols[1], |ui| {
                 ui.horizontal(|ui| {
                     t::heading(ui, "Нагрузка сейчас", "Топ процессов по CPU");
@@ -421,10 +453,8 @@ impl TuneForgeApp {
                         });
                     });
                     let frac = (p.cpu / 100.0).clamp(0.0, 1.0);
-                    let (r, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 4.0),
-                        Sense::hover(),
-                    );
+                    let (r, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
                     ui.painter().rect_filled(r, Rounding::same(2.0), t::STROKE);
                     let mut f = r;
                     f.set_width(r.width() * frac.max(0.02));
@@ -433,7 +463,10 @@ impl TuneForgeApp {
                     ui.add_space(2.0);
                 }
                 ui.add_space(2.0);
-                if ui.link(RichText::new("Все процессы →").size(12.0).color(t::BLUE)).clicked() {
+                if ui
+                    .link(RichText::new("Все процессы →").size(12.0).color(t::BLUE))
+                    .clicked()
+                {
                     self.page = Page::Processes;
                 }
             });
@@ -471,7 +504,10 @@ impl TuneForgeApp {
     // ---------------- cleanup ----------------
 
     fn start_clean_scan(&mut self) {
-        if matches!(self.clean.phase, CleanPhase::Scanning | CleanPhase::Cleaning) {
+        if matches!(
+            self.clean.phase,
+            CleanPhase::Scanning | CleanPhase::Cleaning
+        ) {
             return;
         }
         self.clean.phase = CleanPhase::Scanning;
@@ -611,7 +647,7 @@ impl TuneForgeApp {
                 let ok = rep.errors == 0;
                 egui::Frame::none()
                     .fill(t::GREEN.gamma_multiply(0.10))
-                    .stroke(Stroke::new(1.0, t::GREEN.gamma_multiply(0.35)))
+                    .stroke(Stroke::new(1.0_f32, t::GREEN.gamma_multiply(0.35)))
                     .rounding(Rounding::same(10.0))
                     .inner_margin(egui::Margin::symmetric(12.0, 9.0))
                     .show(ui, |ui| {
@@ -676,7 +712,11 @@ impl TuneForgeApp {
                             t::fmt_bytes(res.bytes)
                         })
                         .font(t::bold(14.0))
-                        .color(if res.bytes > 0 { t::TEXT } else { t::FAINT }),
+                        .color(if res.bytes > 0 {
+                            t::TEXT
+                        } else {
+                            t::FAINT
+                        }),
                     );
                 });
             });
@@ -730,7 +770,7 @@ impl TuneForgeApp {
                         RichText::new("Найти дубликаты").size(13.0).color(t::TEXT),
                     )
                     .fill(t::CARD_HI)
-                    .stroke(Stroke::new(1.0, t::STROKE_HI))
+                    .stroke(Stroke::new(1.0_f32, t::STROKE_HI))
                     .rounding(Rounding::same(10.0))
                     .min_size(Vec2::new(160.0, 36.0));
                     if ui.add_enabled(!job_active, btn).clicked() {
@@ -800,7 +840,10 @@ impl TuneForgeApp {
                         ui.label(RichText::new(name).size(12.5).color(t::TEXT));
                         ui.label(
                             RichText::new(truncate(
-                                &f.path.parent().map(|p| p.display().to_string()).unwrap_or_default(),
+                                &f.path
+                                    .parent()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_default(),
                                 52,
                             ))
                             .size(10.5)
@@ -837,7 +880,10 @@ impl TuneForgeApp {
         }
 
         if let Some(groups) = self.files.dups.clone() {
-            let waste: u64 = groups.iter().map(|g| g.size * (g.paths.len() as u64 - 1)).sum();
+            let waste: u64 = groups
+                .iter()
+                .map(|g| g.size * (g.paths.len() as u64 - 1))
+                .sum();
             t::card().show(ui, |ui| {
                 ui.horizontal(|ui| {
                     t::heading(
@@ -860,7 +906,10 @@ impl TuneForgeApp {
                             .add(
                                 egui::Button::new(
                                     RichText::new(truncate(
-                                        &g.paths[0].file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+                                        &g.paths[0]
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().to_string())
+                                            .unwrap_or_default(),
                                         40,
                                     ))
                                     .size(12.5)
@@ -876,14 +925,20 @@ impl TuneForgeApp {
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let confirm = self.files.confirm_dup == Some(gi);
-                            let label = if confirm { "Точно?" } else { "В корзину" };
+                            let label = if confirm {
+                                "Точно?"
+                            } else {
+                                "В корзину"
+                            };
                             let btn = egui::Button::new(
-                                RichText::new(label)
-                                    .size(11.0)
-                                    .color(if confirm { t::RED } else { t::MUTED }),
+                                RichText::new(label).size(11.0).color(if confirm {
+                                    t::RED
+                                } else {
+                                    t::MUTED
+                                }),
                             )
                             .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::new(1.0, t::STROKE_HI))
+                            .stroke(Stroke::new(1.0_f32, t::STROKE_HI))
                             .rounding(Rounding::same(8.0));
                             if ui.add(btn).clicked() {
                                 if confirm {
@@ -976,7 +1031,8 @@ impl TuneForgeApp {
                 let mut enabled = e.enabled;
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let toggle = ui.add_enabled(e.can_toggle, egui::Checkbox::without_text(&mut enabled));
+                    let toggle =
+                        ui.add_enabled(e.can_toggle, egui::Checkbox::without_text(&mut enabled));
                     if toggle.changed() {
                         let res = if enabled {
                             startup::enable(e)
@@ -985,8 +1041,13 @@ impl TuneForgeApp {
                         };
                         match res {
                             Ok(_) => {
-                                let verb = if enabled { "включена" } else { "отключена" };
-                                action = Some((format!("«{}» {verb} в автозагрузке", e.name), true));
+                                let verb = if enabled {
+                                    "включена"
+                                } else {
+                                    "отключена"
+                                };
+                                action =
+                                    Some((format!("«{}» {verb} в автозагрузке", e.name), true));
                             }
                             Err(err) => {
                                 action = Some((format!("Ошибка: {err}"), false));
@@ -1036,7 +1097,9 @@ impl TuneForgeApp {
                     .unwrap_or(std::cmp::Ordering::Equal)
             }),
             ProcSort::Mem => procs.sort_by(|a, b| b.mem.cmp(&a.mem)),
-            ProcSort::Name => procs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase())),
+            ProcSort::Name => {
+                procs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }
         }
         if !self.proc_desc {
             procs.reverse();
@@ -1054,14 +1117,18 @@ impl TuneForgeApp {
                         let on = self.proc_sort == s;
                         if ui
                             .add(
-                                egui::Button::new(
-                                    RichText::new(label)
-                                        .size(11.5)
-                                        .color(if on { t::ACCENT } else { t::MUTED }),
-                                )
-                                .fill(if on { t::ACCENT_SOFT } else { Color32::TRANSPARENT })
+                                egui::Button::new(RichText::new(label).size(11.5).color(if on {
+                                    t::ACCENT
+                                } else {
+                                    t::MUTED
+                                }))
+                                .fill(if on {
+                                    t::ACCENT_SOFT
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
                                 .stroke(if on {
-                                    Stroke::new(1.0, t::ACCENT.gamma_multiply(0.4))
+                                    Stroke::new(1.0_f32, t::ACCENT.gamma_multiply(0.4))
                                 } else {
                                     Stroke::NONE
                                 })
@@ -1103,17 +1170,19 @@ impl TuneForgeApp {
                     for p in procs.iter().take(80) {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(&p.name).size(12.0).color(t::TEXT));
-                            ui.label(RichText::new(format!("PID {}", p.pid)).size(10.0).color(t::FAINT));
+                            ui.label(
+                                RichText::new(format!("PID {}", p.pid))
+                                    .size(10.0)
+                                    .color(t::FAINT),
+                            );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new("Завершить")
-                                                .size(10.5)
-                                                .color(t::RED),
+                                            RichText::new("Завершить").size(10.5).color(t::RED),
                                         )
                                         .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::new(1.0, t::STROKE))
+                                        .stroke(Stroke::new(1.0_f32, t::STROKE))
                                         .rounding(Rounding::same(7.0)),
                                     )
                                     .clicked()
@@ -1316,7 +1385,7 @@ impl eframe::App for TuneForgeApp {
                         egui::Frame::none()
                             .fill(t::CARD_HI)
                             .stroke(Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 if *ok {
                                     t::GREEN.gamma_multiply(0.5)
                                 } else {
@@ -1326,11 +1395,11 @@ impl eframe::App for TuneForgeApp {
                             .rounding(Rounding::same(12.0))
                             .inner_margin(egui::Margin::symmetric(16.0, 11.0))
                             .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(msg)
-                                        .size(12.0)
-                                        .color(if *ok { t::TEXT } else { t::RED }),
-                                );
+                                ui.label(RichText::new(msg).size(12.0).color(if *ok {
+                                    t::TEXT
+                                } else {
+                                    t::RED
+                                }));
                             });
                     });
             } else {
@@ -1369,12 +1438,7 @@ fn dashboard_gauge(
         });
         ui.add_space(2.0);
         if !history.is_empty() {
-            t::sparkline(
-                ui,
-                Vec2::new(ui.available_width(), 34.0),
-                history,
-                color,
-            );
+            t::sparkline(ui, Vec2::new(ui.available_width(), 34.0), history, color);
         } else {
             ui.add_space(34.0);
         }

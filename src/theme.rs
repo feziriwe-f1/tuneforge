@@ -47,23 +47,23 @@ pub fn install(ctx: &egui::Context) {
     v.window_fill = CARD;
     v.extreme_bg_color = Color32::from_rgb(0x09, 0x0C, 0x11);
     v.faint_bg_color = Color32::from_rgb(0x15, 0x1A, 0x24);
-    v.window_stroke = Stroke::new(1.0, STROKE);
+    v.window_stroke = Stroke::new(1.0_f32, STROKE);
     v.selection.bg_fill = ACCENT_SOFT;
-    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     v.hyperlink_color = BLUE;
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
-    v.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.inactive.bg_fill = CARD;
     v.widgets.inactive.weak_bg_fill = CARD;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0, STROKE);
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, STROKE);
     v.widgets.hovered.bg_fill = CARD_HI;
     v.widgets.hovered.weak_bg_fill = CARD_HI;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, STROKE_HI);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, STROKE_HI);
     v.widgets.active.bg_fill = CARD_HI;
     v.widgets.active.weak_bg_fill = CARD_HI;
-    v.widgets.active.bg_stroke = Stroke::new(1.0, STROKE_HI);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, STROKE_HI);
     v.widgets.inactive.rounding = Rounding::same(10.0);
     v.widgets.hovered.rounding = Rounding::same(10.0);
     v.widgets.active.rounding = Rounding::same(10.0);
@@ -80,7 +80,7 @@ pub fn bold(size: f32) -> FontId {
 pub fn card() -> Frame {
     Frame::none()
         .fill(CARD)
-        .stroke(Stroke::new(1.0, STROKE))
+        .stroke(Stroke::new(1.0_f32, STROKE))
         .rounding(Rounding::same(16.0))
         .inner_margin(Margin::symmetric(18.0, 16.0))
 }
@@ -89,7 +89,7 @@ pub fn card() -> Frame {
 pub fn card_hi() -> Frame {
     Frame::none()
         .fill(CARD_HI)
-        .stroke(Stroke::new(1.0, STROKE_HI))
+        .stroke(Stroke::new(1.0_f32, STROKE_HI))
         .rounding(Rounding::same(14.0))
         .inner_margin(Margin::symmetric(16.0, 14.0))
 }
@@ -115,7 +115,7 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
     ui.painter().rect_stroke(
         rect,
         Rounding::same(8.0),
-        Stroke::new(1.0, color.gamma_multiply(0.35)),
+        Stroke::new(1.0_f32, color.gamma_multiply(0.35)),
     );
     ui.painter()
         .galley(rect.center() - galley.size() / 2.0, galley, color);
@@ -138,14 +138,21 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
 pub fn ghost_button(ui: &mut Ui, label: &str) -> Response {
     let btn = egui::Button::new(egui::RichText::new(label).size(13.0).color(TEXT))
         .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0, STROKE_HI))
+        .stroke(Stroke::new(1.0_f32, STROKE_HI))
         .rounding(Rounding::same(10.0))
         .min_size(Vec2::new(0.0, 34.0));
     ui.add(btn)
 }
 
 /// Circular gauge. Returns the response of the allocated area.
-pub fn ring(ui: &mut Ui, diameter: f32, frac: f32, color: Color32, label: &str, value: &str) -> Response {
+pub fn ring(
+    ui: &mut Ui,
+    diameter: f32,
+    frac: f32,
+    color: Color32,
+    label: &str,
+    value: &str,
+) -> Response {
     let frac = frac.clamp(0.0, 1.0);
     let size = Vec2::new(diameter, diameter + 26.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::hover());
@@ -153,7 +160,7 @@ pub fn ring(ui: &mut Ui, diameter: f32, frac: f32, color: Color32, label: &str, 
     let center = rect.center_top() + Vec2::new(diameter / 2.0, diameter / 2.0);
     let r = diameter / 2.0 - 6.0;
 
-    p.circle_stroke(center, r, Stroke::new(9.0, STROKE));
+    p.circle_stroke(center, r, Stroke::new(9.0_f32, STROKE));
 
     if frac > 0.001 {
         let start = -std::f32::consts::FRAC_PI_2;
@@ -168,18 +175,12 @@ pub fn ring(ui: &mut Ui, diameter: f32, frac: f32, color: Color32, label: &str, 
         // soft glow
         p.add(Shape::line(
             pts.clone(),
-            Stroke::new(13.0, color.gamma_multiply(0.16)),
+            Stroke::new(13.0_f32, color.gamma_multiply(0.16)),
         ));
-        p.add(Shape::line(pts, Stroke::new(9.0, color)));
+        p.add(Shape::line(pts, Stroke::new(9.0_f32, color)));
     }
 
-    p.text(
-        center,
-        Align2::CENTER_CENTER,
-        value,
-        bold(21.0),
-        TEXT,
-    );
+    p.text(center, Align2::CENTER_CENTER, value, bold(21.0), TEXT);
     p.text(
         center + Vec2::new(0.0, 17.0),
         Align2::CENTER_CENTER,
@@ -231,13 +232,14 @@ pub fn sparkline(ui: &mut Ui, size: Vec2, data: &[f32], color: Color32) {
         color.gamma_multiply(0.10),
         Stroke::NONE,
     ));
-    p.add(Shape::line(pts, Stroke::new(1.6, color)));
+    p.add(Shape::line(pts, Stroke::new(1.6_f32, color)));
 }
 
 /// Sidebar item: icon + label, pill background when selected / hovered.
 pub fn nav_item(ui: &mut Ui, icon: &str, label: &str, selected: bool) -> Response {
     let height = 40.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let hover = ui.ctx().animate_bool(resp.id, resp.hovered());
     let p = ui.painter();
     let bg = if selected {
@@ -284,7 +286,7 @@ pub fn divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment(
         [rect.left_center(), rect.right_center()],
-        Stroke::new(1.0, STROKE),
+        Stroke::new(1.0_f32, STROKE),
     );
 }
 
