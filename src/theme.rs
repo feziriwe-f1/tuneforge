@@ -103,7 +103,7 @@ pub fn card() -> Frame {
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, STROKE))
         .rounding(Rounding::same(16.0))
-        .inner_margin(Margin::symmetric(18.0, 16.0))
+        .inner_margin(Margin::symmetric(18.0, 14.0))
 }
 
 #[allow(dead_code)]
@@ -191,7 +191,7 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) {
 
 /// Custom button with a vector icon. Auto width, or full width when `wide`.
 pub fn button(ui: &mut Ui, icon: Icon, label: &str, kind: BtnKind) -> Response {
-    button_impl(ui, icon, label, kind, false, None)
+    button_impl(ui, icon, label, kind, false, None, None)
 }
 
 pub fn button_colored(
@@ -201,11 +201,16 @@ pub fn button_colored(
     kind: BtnKind,
     color: Color32,
 ) -> Response {
-    button_impl(ui, icon, label, kind, false, Some(color))
+    button_impl(ui, icon, label, kind, false, Some(color), None)
 }
 
 pub fn button_wide(ui: &mut Ui, icon: Icon, label: &str, kind: BtnKind) -> Response {
-    button_impl(ui, icon, label, kind, true, None)
+    button_impl(ui, icon, label, kind, true, None, None)
+}
+
+/// Button with a fixed width (for table-like layouts).
+pub fn button_sized(ui: &mut Ui, icon: Icon, label: &str, kind: BtnKind, width: f32) -> Response {
+    button_impl(ui, icon, label, kind, false, None, Some(width))
 }
 
 fn button_impl(
@@ -215,6 +220,7 @@ fn button_impl(
     kind: BtnKind,
     wide: bool,
     tint: Option<Color32>,
+    fixed_width: Option<f32>,
 ) -> Response {
     let enabled = ui.is_enabled();
     let link = kind == BtnKind::Link;
@@ -246,8 +252,10 @@ fn button_impl(
     let gap = 8.0;
     let pad_x = if link { 6.0 } else { 18.0 };
     let content = icon_size + gap + galley.size().x;
-    let height = if link { 24.0 } else { 38.0 };
-    let width = if wide {
+    let height = if link { 24.0 } else { 34.0 };
+    let width = if let Some(w) = fixed_width {
+        w.min(ui.available_width())
+    } else if wide {
         ui.available_width()
     } else {
         (content + pad_x * 2.0).min(ui.available_width())
@@ -355,9 +363,15 @@ pub fn ring(
         p.add(Shape::line(pts, Stroke::new(9.0_f32, color)));
     }
 
-    p.text(center, Align2::CENTER_CENTER, value, bold(21.0), TEXT);
     p.text(
-        center + Vec2::new(0.0, 17.0),
+        center,
+        Align2::CENTER_CENTER,
+        value,
+        bold((diameter * 0.24).clamp(15.0, 24.0)),
+        TEXT,
+    );
+    p.text(
+        center + Vec2::new(0.0, diameter * 0.20),
         Align2::CENTER_CENTER,
         label,
         egui::FontId::proportional(11.5),
