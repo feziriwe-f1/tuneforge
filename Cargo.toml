@@ -1,6 +1,6 @@
 [package]
 name = "tuneforge"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "TuneForge — a fast, beautiful PC optimizer written in Rust"
 license = "MIT"
@@ -24,6 +24,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_Threading",
     "Win32_System_ProcessStatus",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Security",
+    "Win32_System_Registry",
 ] }
 
 [profile.release]

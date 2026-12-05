@@ -9,10 +9,20 @@
 //! skips system components, updates and entries without DisplayName.
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
 
 use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
+use crate::elevate;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone)]
 pub struct InstalledApp {
     pub name: String,
     pub version: String,
@@ -21,6 +31,8 @@ pub struct InstalledApp {
     pub install_location: Option<PathBuf>,
     /// Raw UninstallString (executed through cmd /C, no extra flags injected).
     pub uninstall_string: Option<String>,
+    /// Installer-provided silent uninstall command, when available.
+    pub quiet_uninstall_string: Option<String>,
     /// EstimatedSize converted from KB to bytes.
     pub size_bytes: Option<u64>,
     /// Raw InstallDate "YYYYMMDD" if present.
@@ -105,6 +117,7 @@ fn read_app(key: &RegKey, scope: &str) -> Option<InstalledApp> {
         publisher: key.get_value::<String, _>("Publisher").unwrap_or_default(),
         install_location,
         uninstall_string: value_string(key, "UninstallString"),
+        quiet_uninstall_string: value_string(key, "QuietUninstallString"),
         size_bytes,
         install_date: value_string(key, "InstallDate"),
         scope: scope.to_string(),
@@ -133,21 +146,105 @@ pub fn list_apps() -> Vec<InstalledApp> {
     apps
 }
 
-/// Spawn the UninstallString through `cmd /C`. Empty/missing command -> Err with a Russian message.
-pub fn run_uninstall(app: &InstalledApp) -> Result<(), String> {
-    let Some(cmd) = app
-        .uninstall_string
-        .as_deref()
+/// Best command for removing this app: the installer's quiet command when it
+/// exists (after the UI confirmation), otherwise the normal uninstall string.
+pub fn uninstall_command(app: &InstalledApp) -> Option<String> {
+    app.quiet_uninstall_string
+        .clone()
+        .or_else(|| app.uninstall_string.clone())
         .filter(|s| !s.trim().is_empty())
-    else {
-        return Err("У этой программы нет команды удаления".into());
-    };
+}
 
-    Command::new("cmd")
+/// Whether the command is silent (no wizard) — used for the confirmation text.
+pub fn is_silent(app: &InstalledApp) -> bool {
+    app.quiet_uninstall_string.is_some()
+}
+
+/// Run the uninstaller in the background and report the real result.
+pub fn spawn_uninstall(app: InstalledApp) -> Result<Receiver<Result<(), String>>, String> {
+    let cmd = uninstall_command(&app)
+        .ok_or_else(|| "У этой программы нет команды удаления".to_string())?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(run_command_wait(&cmd));
+    });
+    Ok(rx)
+}
+
+/// `cmd /C <command>` waits for GUI uninstallers and MSI dialogs too.
+fn run_command_wait(cmd: &str) -> Result<(), String> {
+    match run_cmd(cmd) {
+        Ok(()) => Ok(()),
+        Err(msg) if elevate::needs_admin(&msg) => {
+            // Machine-wide uninstaller: retry through UAC.
+            match elevate::run_elevated_wait("cmd.exe", &["/C", cmd]) {
+                Ok(0) => Ok(()),
+                Ok(code) => Err(format!("{msg} · с правами администратора: код {code}")),
+                Err(e) => Err(format!("{msg} · {e}")),
+            }
+        }
+        Err(msg) => Err(msg),
+    }
+}
+
+fn run_cmd(cmd: &str) -> Result<(), String> {
+    let out = Command::new("cmd")
         .args(["/C", cmd])
-        .spawn()
-        .map(|_child| ())
-        .map_err(|e| format!("Не удалось запустить удаление: {e}"))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Не удалось запустить деинсталлятор: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let detail = last_line(&stderr)
+        .or_else(|| last_line(&stdout))
+        .unwrap_or_else(|| "деинсталлятор завершился с ошибкой".to_string());
+    Err(format!(
+        "Код {}: {}",
+        out.status.code().unwrap_or(-1),
+        detail.chars().take(200).collect::<String>()
+    ))
+}
+
+fn last_line(s: &str) -> Option<String> {
+    s.lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .map(|l| l.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmd_wait_reports_exit_code() {
+        assert!(run_cmd("exit 0").is_ok());
+        let err = run_cmd("exit 7").unwrap_err();
+        assert!(err.contains('7'), "{err}");
+    }
+
+    #[test]
+    fn uninstall_command_prefers_quiet() {
+        let mut app = InstalledApp {
+            name: "Test".into(),
+            version: String::new(),
+            publisher: String::new(),
+            install_location: None,
+            uninstall_string: Some("unins.exe /gui".into()),
+            quiet_uninstall_string: Some("unins.exe /S".into()),
+            size_bytes: None,
+            install_date: None,
+            scope: "HKCU".into(),
+        };
+        assert_eq!(uninstall_command(&app).as_deref(), Some("unins.exe /S"));
+        assert!(is_silent(&app));
+        app.quiet_uninstall_string = None;
+        assert_eq!(uninstall_command(&app).as_deref(), Some("unins.exe /gui"));
+        assert!(!is_silent(&app));
+    }
 }
 
 /// Open the install directory in Explorer if it exists.

@@ -8,6 +8,8 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
+use crate::elevate;
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 #[cfg(windows)]
@@ -197,6 +199,38 @@ fn split_columns(s: &str) -> Vec<String> {
     cols
 }
 
+/// Try a normal winget install; if it fails because of permissions, retry with
+/// UAC elevation (the user sees the standard consent prompt).
+fn run_install(args: &[&str]) -> Result<(), String> {
+    match winget_cmd(args).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let detail = {
+                let d = tail(&stderr);
+                if d.is_empty() {
+                    tail(&stdout)
+                } else {
+                    d
+                }
+            };
+            let code = out.status.code().unwrap_or(-1);
+            let msg = format!("winget (код {code}): {detail}");
+            if elevate::needs_admin(&msg) {
+                match elevate::run_elevated_wait("winget.exe", args) {
+                    Ok(0) => Ok(()),
+                    Ok(c) => Err(format!("{msg} · с правами администратора: код {c}")),
+                    Err(e) => Err(format!("{msg} · {e}")),
+                }
+            } else {
+                Err(msg)
+            }
+        }
+        Err(e) => Err(format!("Не удалось запустить winget: {e}")),
+    }
+}
+
 /// Spawn a listing job.
 pub fn spawn_list() -> Receiver<UpdMsg> {
     let (tx, rx) = mpsc::channel();
@@ -226,16 +260,7 @@ pub fn spawn_install(id: Option<String>, label: String) -> Receiver<UpdMsg> {
             }
             None => args.push("--all"),
         }
-        let result = match winget_cmd(&args).output() {
-            Ok(out) if out.status.success() => Ok(()),
-            Ok(out) => {
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let d = tail(&stderr);
-                Err(if d.is_empty() { tail(&stdout) } else { d })
-            }
-            Err(e) => Err(format!("Не удалось запустить winget: {e}")),
-        };
+        let result = run_install(&args);
         let _ = tx.send(UpdMsg::Installed(result, label));
     });
     rx
