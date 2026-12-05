@@ -14,6 +14,7 @@ use crate::startup::{self, StartupEntry};
 use crate::sys::{self, Monitor};
 use crate::theme as t;
 use crate::uninstaller::{self, InstalledApp};
+use crate::updater::{self, UpdMsg, UpdateItem};
 use eframe::egui::{
     self, Align, Align2, Color32, FontId, Layout, RichText, Rounding, ScrollArea, Sense, Stroke,
     Vec2,
@@ -26,6 +27,7 @@ enum Page {
     Disk,
     Files,
     Programs,
+    Updates,
     Startup,
     Processes,
     About,
@@ -39,6 +41,7 @@ impl Page {
             Page::Disk => Icon::Disk,
             Page::Files => Icon::Folder,
             Page::Programs => Icon::Package,
+            Page::Updates => Icon::Download,
             Page::Startup => Icon::Bolt,
             Page::Processes => Icon::Bars,
             Page::About => Icon::Info,
@@ -51,6 +54,7 @@ impl Page {
             Page::Disk => "Диск",
             Page::Files => "Файлы",
             Page::Programs => "Программы",
+            Page::Updates => "Обновления",
             Page::Startup => "Автозагрузка",
             Page::Processes => "Процессы",
             Page::About => "О программе",
@@ -63,6 +67,7 @@ impl Page {
             Page::Disk => "Какие папки занимают место на диске C:",
             Page::Files => "Крупные файлы и дубликаты на диске",
             Page::Programs => "Установленные программы и их удаление",
+            Page::Updates => "Доступные обновления программ через winget",
             Page::Startup => "Программы, стартующие вместе с Windows",
             Page::Processes => "Что нагружает процессор и память",
             Page::About => "TuneForge — открытый проект на Rust",
@@ -136,6 +141,15 @@ struct ProgramsState {
     filter: String,
 }
 
+struct UpdatesState {
+    items: Option<Vec<UpdateItem>>,
+    job: Option<String>,
+    rx: Option<mpsc::Receiver<UpdMsg>>,
+    error: Option<String>,
+    checked: Option<Instant>,
+    available: Option<bool>,
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum ProcSort {
     Cpu,
@@ -152,6 +166,7 @@ pub struct TuneForgeApp {
     startup: StartupState,
     disk: DiskState,
     programs: ProgramsState,
+    updates: UpdatesState,
     proc_filter: String,
     proc_sort: ProcSort,
     proc_desc: bool,
@@ -210,6 +225,14 @@ impl TuneForgeApp {
             programs: ProgramsState {
                 apps: None,
                 filter: String::new(),
+            },
+            updates: UpdatesState {
+                items: None,
+                job: None,
+                rx: None,
+                error: None,
+                checked: None,
+                available: None,
             },
             proc_filter: String::new(),
             proc_sort: ProcSort::Cpu,
@@ -274,6 +297,7 @@ impl TuneForgeApp {
                     Page::Disk,
                     Page::Files,
                     Page::Programs,
+                    Page::Updates,
                     Page::Startup,
                     Page::Processes,
                 ] {
@@ -304,7 +328,7 @@ impl TuneForgeApp {
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("v0.3.1 · MIT License")
+                RichText::new("v0.4.0 · MIT License")
                     .size(10.0)
                     .color(t::FAINT),
             );
@@ -370,6 +394,7 @@ impl TuneForgeApp {
                     Page::Disk => self.disk_page(ui),
                     Page::Files => self.files_page(ui),
                     Page::Programs => self.programs_page(ui),
+                    Page::Updates => self.updates_page(ui),
                     Page::Startup => self.startup_page(ui),
                     Page::Processes => self.processes_page(ui),
                     Page::About => self.about_page(ui),
@@ -1260,6 +1285,165 @@ impl TuneForgeApp {
         });
     }
 
+    // ---------------- updates ----------------
+
+    fn start_update_check(&mut self) {
+        if self.updates.rx.is_some() {
+            return;
+        }
+        self.updates.error = None;
+        self.updates.job = Some("Проверка обновлений…".to_string());
+        self.updates.rx = Some(updater::spawn_list());
+    }
+
+    fn start_update_install(&mut self, id: Option<String>, label: String) {
+        if self.updates.rx.is_some() {
+            return;
+        }
+        self.updates.job = Some(format!("Обновление: {label}…"));
+        self.updates.rx = Some(updater::spawn_install(id, label));
+    }
+
+    fn updates_page(&mut self, ui: &mut egui::Ui) {
+        if self.updates.available.is_none() {
+            self.updates.available = Some(updater::available());
+        }
+        if self.updates.available == Some(false) {
+            t::card().show(ui, |ui| {
+                t::heading_icon(
+                    ui,
+                    Icon::Warning,
+                    "winget не найден",
+                    "Установи App Installer из Microsoft Store — через него TuneForge обновляет программы.",
+                );
+            });
+            return;
+        }
+
+        let busy = self.updates.rx.is_some();
+        if self.updates.items.is_none() && !busy && self.updates.error.is_none() {
+            self.start_update_check();
+        }
+        let count = self.updates.items.as_ref().map(|v| v.len()).unwrap_or(0);
+        let status = match &self.updates.job {
+            Some(j) => j.clone(),
+            None => match self.updates.checked {
+                Some(t0) => format!("Проверено {}", ago(t0.elapsed())),
+                None => String::new(),
+            },
+        };
+
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                if t::button(ui, Icon::Refresh, "Проверить", t::BtnKind::Ghost).clicked() {
+                    self.start_update_check();
+                }
+                if count > 0
+                    && t::button(ui, Icon::Download, "Обновить всё", t::BtnKind::Primary).clicked()
+                {
+                    self.start_update_install(None, "все пакеты".to_string());
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if busy {
+                    ui.add(egui::Spinner::new().size(14.0).color(t::ACCENT));
+                }
+                if !status.is_empty() {
+                    ui.label(RichText::new(status).size(11.5).color(t::MUTED));
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        if let Some(err) = self.updates.error.clone() {
+            t::card().show(ui, |ui| {
+                t::heading_icon(
+                    ui,
+                    Icon::Warning,
+                    "Не удалось получить список обновлений",
+                    &err,
+                );
+            });
+            ui.add_space(10.0);
+        }
+
+        let mut pending: Option<(Option<String>, String)> = None;
+        match &self.updates.items {
+            Some(items) if items.is_empty() => {
+                t::card().show(ui, |ui| {
+                    t::empty_state(
+                        ui,
+                        Icon::Shield,
+                        "Всё актуально",
+                        "winget не нашёл доступных обновлений — можно выдохнуть.",
+                    );
+                });
+            }
+            Some(items) => {
+                t::card().show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("Найдено обновлений: {count}"))
+                            .size(11.0)
+                            .color(t::MUTED),
+                    );
+                    ui.add_space(8.0);
+                    for (i, it) in items.iter().enumerate() {
+                        if i > 0 {
+                            t::divider(ui);
+                        }
+                        ui.horizontal(|ui| {
+                            let name_w = (ui.available_width() - 390.0).max(150.0);
+                            let x_start = ui.cursor().left();
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(name_w, 36.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.label(RichText::new(&it.name).size(12.5).color(t::TEXT));
+                                    ui.label(RichText::new(&it.id).size(10.0).color(t::FAINT));
+                                },
+                            );
+                            let used = ui.cursor().left() - x_start;
+                            if used < name_w {
+                                ui.add_space(name_w - used);
+                            }
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(&it.current).size(11.0).color(t::MUTED));
+                            ui.label(RichText::new("→").size(11.0).color(t::FAINT));
+                            t::pill(ui, &it.available, t::GREEN);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if t::button_sized(
+                                    ui,
+                                    Icon::Download,
+                                    "Обновить",
+                                    t::BtnKind::Ghost,
+                                    106.0,
+                                )
+                                .clicked()
+                                {
+                                    pending = Some((Some(it.id.clone()), it.name.clone()));
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+            None => {
+                t::card().show(ui, |ui| {
+                    t::empty_state(
+                        ui,
+                        Icon::Download,
+                        "Проверка…",
+                        "winget ищет доступные обновления.",
+                    );
+                });
+            }
+        }
+
+        if let Some((id, label)) = pending {
+            self.start_update_install(id, label);
+        }
+    }
+
     // ---------------- about ----------------
 
     fn about_page(&mut self, ui: &mut egui::Ui) {
@@ -1278,7 +1462,7 @@ impl TuneForgeApp {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("TuneForge").font(t::bold(22.0)).color(t::TEXT));
                     ui.label(
-                        RichText::new("v0.3.1 · открытый проект · MIT License")
+                        RichText::new("v0.4.0 · открытый проект · MIT License")
                             .size(11.5)
                             .color(t::MUTED),
                     );
@@ -2069,6 +2253,39 @@ impl TuneForgeApp {
                 true,
             );
         }
+
+        // updates channel
+        let mut umsgs = Vec::new();
+        if let Some(rx) = &self.updates.rx {
+            while let Ok(m) = rx.try_recv() {
+                umsgs.push(m);
+            }
+        }
+        for m in umsgs {
+            self.updates.rx = None;
+            match m {
+                UpdMsg::Listed(Ok(v)) => {
+                    self.updates.items = Some(v);
+                    self.updates.error = None;
+                    self.updates.job = None;
+                    self.updates.checked = Some(Instant::now());
+                }
+                UpdMsg::Listed(Err(e)) => {
+                    self.updates.error = Some(e);
+                    self.updates.job = None;
+                }
+                UpdMsg::Installed(Ok(()), label) => {
+                    self.notify(format!("Обновлено: {label}"), true);
+                    self.updates.items = None;
+                    self.updates.job = None;
+                    self.start_update_check();
+                }
+                UpdMsg::Installed(Err(e), label) => {
+                    self.notify(format!("Не удалось обновить {label}: {e}"), false);
+                    self.updates.job = None;
+                }
+            }
+        }
     }
 }
 
@@ -2133,6 +2350,19 @@ impl eframe::App for TuneForgeApp {
 }
 
 // ---------------- widgets / helpers ----------------
+
+fn ago(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 5 {
+        "только что".to_string()
+    } else if s < 60 {
+        format!("{s} с назад")
+    } else if s < 3_600 {
+        format!("{} мин назад", s / 60)
+    } else {
+        format!("{} ч назад", s / 3_600)
+    }
+}
 
 fn dashboard_gauge(
     ui: &mut egui::Ui,

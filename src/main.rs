@@ -10,6 +10,7 @@ mod startup;
 mod sys;
 mod theme;
 mod uninstaller;
+mod updater;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
