@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::path::PathBuf;
+
 mod app;
 mod autoclean;
 mod bigfiles;
@@ -8,6 +10,8 @@ mod diskusage;
 mod elevate;
 mod icons;
 mod optimize;
+mod selfupdate;
+mod shredder;
 mod startup;
 mod sys;
 mod theme;
@@ -16,6 +20,44 @@ mod updater;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--check-updates") {
+        match selfupdate::check_latest() {
+            Ok(r) => {
+                println!(
+                    "current={} latest={} newer={} installer={}",
+                    selfupdate::current_version(),
+                    r.tag,
+                    selfupdate::is_newer(&r.tag, selfupdate::current_version()),
+                    r.installer_name.as_deref().unwrap_or("-")
+                );
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--download-update") {
+        let result = (|| -> Result<PathBuf, String> {
+            let release = selfupdate::check_latest()?;
+            let progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            selfupdate::download_installer(&release, progress, total)
+        })();
+        match result {
+            Ok(path) => println!(
+                "downloaded={} size={}",
+                path.display(),
+                std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+            ),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
     if args.iter().any(|a| a == "--clean") {
         let rep = autoclean::clean_now();
         eprintln!(

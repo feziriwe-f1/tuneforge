@@ -2,7 +2,7 @@
 ; Per-user install, no admin rights required.
 
 #define MyAppName "TuneForge"
-#define MyAppVersion "0.5.0"
+#define MyAppVersion "0.6.0"
 #define MyAppPublisher "feziriwe-f1"
 #define MyAppURL "https://github.com/feziriwe-f1/tuneforge"
 #define MyAppExeName "tuneforge.exe"

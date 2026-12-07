@@ -11,6 +11,8 @@ use crate::cleaner::{self, Category, CleanReport, ScanResult};
 use crate::diskusage::{self, FolderSlice};
 use crate::icons::{self, Icon};
 use crate::optimize::{self, PowerPlan};
+use crate::selfupdate::{self, ReleaseInfo};
+use crate::shredder::{self, ShredReport};
 use crate::startup::{self, StartupEntry};
 use crate::sys::{self, Monitor};
 use crate::theme as t;
@@ -28,6 +30,7 @@ enum Page {
     Optimize,
     Disk,
     Files,
+    Shredder,
     Programs,
     Updates,
     Startup,
@@ -43,6 +46,7 @@ impl Page {
             Page::Optimize => Icon::Chip,
             Page::Disk => Icon::Disk,
             Page::Files => Icon::Folder,
+            Page::Shredder => Icon::Trash,
             Page::Programs => Icon::Package,
             Page::Updates => Icon::Download,
             Page::Startup => Icon::Bolt,
@@ -57,6 +61,7 @@ impl Page {
             Page::Optimize => "Оптимизация",
             Page::Disk => "Диск",
             Page::Files => "Файлы",
+            Page::Shredder => "Шредер",
             Page::Programs => "Программы",
             Page::Updates => "Обновления",
             Page::Startup => "Автозагрузка",
@@ -71,6 +76,7 @@ impl Page {
             Page::Optimize => "Игровой режим, питание и быстродействие системы",
             Page::Disk => "Какие папки занимают место на диске C:",
             Page::Files => "Крупные файлы и дубликаты на диске",
+            Page::Shredder => "Безвозвратное удаление файлов перезаписью",
             Page::Programs => "Установленные программы и их удаление",
             Page::Updates => "Доступные обновления программ через winget",
             Page::Startup => "Программы, стартующие вместе с Windows",
@@ -159,10 +165,41 @@ struct OptimizeState {
     loaded: bool,
     game_mode: Option<bool>,
     dvr: Option<bool>,
+    game_bar: Option<bool>,
+    mouse_accel: Option<bool>,
     best_perf: Option<bool>,
+    restore: Option<bool>,
     plan: Option<PowerPlan>,
     busy: Option<String>,
     rx: Option<mpsc::Receiver<(String, Result<String, String>)>>,
+}
+
+struct ShredState {
+    files: Vec<PathBuf>,
+    confirm: bool,
+    busy: bool,
+    done: Arc<AtomicU64>,
+    cancel: Arc<AtomicBool>,
+    total: u64,
+    rx: Option<mpsc::Receiver<ShredReport>>,
+    skipped: usize,
+}
+
+enum SelfUpdMsg {
+    Checked(Result<ReleaseInfo, String>),
+    Downloaded(Result<PathBuf, String>),
+}
+
+struct SelfUpdateState {
+    checked: bool,
+    busy_check: bool,
+    info: Option<ReleaseInfo>,
+    error: Option<String>,
+    downloading: bool,
+    progress: Arc<AtomicU64>,
+    total: Arc<AtomicU64>,
+    installer: Option<PathBuf>,
+    rx: Option<mpsc::Receiver<SelfUpdMsg>>,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -176,11 +213,14 @@ enum ProcSort {
 enum OptAct {
     GameMode(bool),
     Dvr(bool),
+    GameBar(bool),
+    Mouse(bool),
     Visual(bool),
     PlanHigh,
     PlanLow,
     Profile,
     Reset,
+    RestorePoint,
 }
 
 pub struct TuneForgeApp {
@@ -194,6 +234,8 @@ pub struct TuneForgeApp {
     programs: ProgramsState,
     updates: UpdatesState,
     optimize: OptimizeState,
+    shred: ShredState,
+    self_upd: SelfUpdateState,
     pending_uninstall: Option<InstalledApp>,
     uninstall_rx: Option<mpsc::Receiver<Result<(), String>>>,
     uninstalling: Option<String>,
@@ -268,9 +310,33 @@ impl TuneForgeApp {
                 loaded: false,
                 game_mode: None,
                 dvr: None,
+                game_bar: None,
+                mouse_accel: None,
                 best_perf: None,
+                restore: None,
                 plan: None,
                 busy: None,
+                rx: None,
+            },
+            shred: ShredState {
+                files: Vec::new(),
+                confirm: false,
+                busy: false,
+                done: Arc::new(AtomicU64::new(0)),
+                cancel: Arc::new(AtomicBool::new(false)),
+                total: 0,
+                rx: None,
+                skipped: 0,
+            },
+            self_upd: SelfUpdateState {
+                checked: false,
+                busy_check: false,
+                info: None,
+                error: None,
+                downloading: false,
+                progress: Arc::new(AtomicU64::new(0)),
+                total: Arc::new(AtomicU64::new(0)),
+                installer: None,
                 rx: None,
             },
             pending_uninstall: None,
@@ -339,6 +405,7 @@ impl TuneForgeApp {
                     Page::Optimize,
                     Page::Disk,
                     Page::Files,
+                    Page::Shredder,
                     Page::Programs,
                     Page::Updates,
                     Page::Startup,
@@ -371,7 +438,7 @@ impl TuneForgeApp {
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("v0.5.0 · MIT License")
+                RichText::new("v0.6.0 · MIT License")
                     .size(10.0)
                     .color(t::FAINT),
             );
@@ -437,6 +504,7 @@ impl TuneForgeApp {
                     Page::Optimize => self.optimize_page(ui),
                     Page::Disk => self.disk_page(ui),
                     Page::Files => self.files_page(ui),
+                    Page::Shredder => self.shredder_page(ui),
                     Page::Programs => self.programs_page(ui),
                     Page::Updates => self.updates_page(ui),
                     Page::Startup => self.startup_page(ui),
@@ -1334,7 +1402,10 @@ impl TuneForgeApp {
     fn refresh_optimize(&mut self) {
         self.optimize.game_mode = optimize::game_mode();
         self.optimize.dvr = optimize::game_dvr();
+        self.optimize.game_bar = optimize::game_bar();
+        self.optimize.mouse_accel = optimize::mouse_accel();
         self.optimize.best_perf = optimize::best_performance();
+        self.optimize.restore = optimize::restore_enabled();
         self.optimize.plan = optimize::active_plan();
         self.optimize.loaded = true;
     }
@@ -1395,6 +1466,36 @@ impl TuneForgeApp {
                     ui.label(RichText::new(b).size(11.5).color(t::MUTED));
                 }
             });
+            ui.add_space(8.0);
+            t::divider(ui);
+            let restore = self.optimize.restore;
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Точка восстановления").size(12.0).color(t::TEXT));
+                    ui.label(
+                        RichText::new(if restore == Some(false) {
+                            "Защита системы выключена — включи её в свойствах системы"
+                        } else {
+                            "Checkpoint-Computer · Windows покажет UAC"
+                        })
+                        .size(10.2)
+                        .color(t::FAINT),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_enabled_ui(restore != Some(false) && busy.is_none(), |ui| {
+                        if t::button(ui, Icon::Refresh, "Создать", t::BtnKind::Ghost).clicked() {
+                            act = Some(OptAct::RestorePoint);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    match restore {
+                        Some(true) => t::pill(ui, "включена", t::GREEN),
+                        Some(false) => t::pill(ui, "выключена", t::MUTED),
+                        None => t::pill(ui, "неизвестно", t::FAINT),
+                    }
+                });
+            });
         });
 
         ui.add_space(10.0);
@@ -1437,6 +1538,38 @@ impl TuneForgeApp {
                 },
             ) {
                 act = Some(OptAct::Dvr(dvr != Some(false)));
+            }
+            t::divider(ui);
+
+            let gb = self.optimize.game_bar;
+            if opt_row(
+                ui,
+                "Xbox Game Bar",
+                "Оверлей и виджеты Game Bar могут отнимать FPS",
+                gb,
+                if gb == Some(false) {
+                    "Включить"
+                } else {
+                    "Отключить"
+                },
+            ) {
+                act = Some(OptAct::GameBar(gb != Some(false)));
+            }
+            t::divider(ui);
+
+            let mouse = self.optimize.mouse_accel;
+            if opt_row(
+                ui,
+                "Ускорение мыши",
+                "Отключить акселерацию для точного прицела (1:1)",
+                mouse,
+                if mouse == Some(false) {
+                    "Включить"
+                } else {
+                    "Отключить"
+                },
+            ) {
+                act = Some(OptAct::Mouse(mouse != Some(false)));
             }
             t::divider(ui);
 
@@ -1535,6 +1668,28 @@ impl TuneForgeApp {
                 }
                 .into())
             }),
+            Some(OptAct::GameBar(on)) => self.opt_start("Xbox Game Bar", move || {
+                optimize::set_game_bar(on)?;
+                Ok(if on {
+                    "включён"
+                } else {
+                    "отключён"
+                }
+                .into())
+            }),
+            Some(OptAct::Mouse(on)) => self.opt_start("Ускорение мыши", move || {
+                optimize::set_mouse_accel(on)?;
+                Ok(if on {
+                    "включено"
+                } else {
+                    "отключено"
+                }
+                .into())
+            }),
+            Some(OptAct::RestorePoint) => self
+                .opt_start("Точка восстановления", || {
+                    optimize::create_restore_point()
+                }),
             Some(OptAct::Visual(best)) => {
                 self.opt_start("Визуальные эффекты", move || {
                     optimize::set_best_performance(best)?;
@@ -1723,7 +1878,60 @@ impl TuneForgeApp {
 
     // ---------------- about ----------------
 
+    fn check_self_update(&mut self) {
+        if self.self_upd.rx.is_some() {
+            return;
+        }
+        self.self_upd.busy_check = true;
+        self.self_upd.error = None;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(SelfUpdMsg::Checked(selfupdate::check_latest()));
+        });
+        self.self_upd.rx = Some(rx);
+    }
+
+    fn download_self_update(&mut self) {
+        if self.self_upd.rx.is_some() {
+            return;
+        }
+        let Some(info) = self.self_upd.info.clone() else {
+            return;
+        };
+        self.self_upd.downloading = true;
+        self.self_upd.progress = Arc::new(AtomicU64::new(0));
+        self.self_upd.total = Arc::new(AtomicU64::new(0));
+        let progress = self.self_upd.progress.clone();
+        let total = self.self_upd.total.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = selfupdate::download_installer(&info, progress, total);
+            let _ = tx.send(SelfUpdMsg::Downloaded(res));
+        });
+        self.self_upd.rx = Some(rx);
+    }
+
+    fn run_self_installer(&mut self) {
+        let Some(path) = self.self_upd.installer.clone() else {
+            return;
+        };
+        match selfupdate::launch_installer(&path) {
+            Ok(()) => self.notify(
+                "Установщик запущен — заверши установку и перезапусти TuneForge",
+                true,
+            ),
+            Err(e) => self.notify(e, false),
+        }
+    }
+
     fn about_page(&mut self, ui: &mut egui::Ui) {
+        if !self.self_upd.checked
+            && !self.self_upd.busy_check
+            && self.self_upd.rx.is_none()
+            && self.self_upd.error.is_none()
+        {
+            self.check_self_update();
+        }
         t::card().show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(54.0), Sense::hover());
@@ -1739,7 +1947,7 @@ impl TuneForgeApp {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("TuneForge").font(t::bold(22.0)).color(t::TEXT));
                     ui.label(
-                        RichText::new("v0.5.0 · открытый проект · MIT License")
+                        RichText::new("v0.6.0 · открытый проект · MIT License")
                             .size(11.5)
                             .color(t::MUTED),
                     );
@@ -1780,6 +1988,160 @@ impl TuneForgeApp {
                 .color(t::YELLOW),
             );
         });
+
+        ui.add_space(10.0);
+        let mut do_check = false;
+        let mut do_download = false;
+        let mut do_install = false;
+        let mut do_open = false;
+        t::card().show(ui, |ui| {
+            t::heading_icon(
+                ui,
+                Icon::Download,
+                "Обновление TuneForge",
+                "Новые версии загружаются напрямую с GitHub Releases",
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Установлена v{}", selfupdate::current_version()))
+                        .size(12.5)
+                        .color(t::TEXT),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.self_upd.busy_check {
+                        ui.add(egui::Spinner::new().size(14.0).color(t::ACCENT));
+                        ui.label(RichText::new("Проверка GitHub…").size(11.0).color(t::MUTED));
+                    }
+                    ui.add_enabled_ui(
+                        !self.self_upd.busy_check && !self.self_upd.downloading,
+                        |ui| {
+                            if t::button(ui, Icon::Refresh, "Проверить", t::BtnKind::Ghost)
+                                .clicked()
+                            {
+                                do_check = true;
+                            }
+                        },
+                    );
+                });
+            });
+
+            if let Some(err) = &self.self_upd.error {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Не удалось проверить: {err}"))
+                        .size(11.0)
+                        .color(t::RED),
+                );
+            }
+
+            if let Some(info) = &self.self_upd.info {
+                ui.add_space(6.0);
+                if selfupdate::is_newer(&info.tag, selfupdate::current_version()) {
+                    ui.label(
+                        RichText::new(format!("Доступна {} · {}", info.tag, info.name))
+                            .size(13.0)
+                            .font(t::bold(13.0))
+                            .color(t::GREEN),
+                    );
+                    if !info.notes.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(truncate(
+                                &info.notes.lines().collect::<Vec<_>>().join(" "),
+                                260,
+                            ))
+                            .size(10.8)
+                            .color(t::MUTED),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if info.installer_url.is_some()
+                            && t::button(
+                                ui,
+                                Icon::Download,
+                                "Скачать установщик",
+                                t::BtnKind::Primary,
+                            )
+                            .clicked()
+                        {
+                            do_download = true;
+                        }
+                        if t::button(ui, Icon::Link, "Открыть на GitHub", t::BtnKind::Ghost)
+                            .clicked()
+                        {
+                            do_open = true;
+                        }
+                    });
+                } else {
+                    t::pill(ui, "актуально", t::GREEN);
+                    ui.label(
+                        RichText::new(
+                            "Установлена последняя версия — можно спокойно пользоваться.",
+                        )
+                        .size(11.0)
+                        .color(t::MUTED),
+                    );
+                }
+            }
+
+            if self.self_upd.downloading {
+                let done = self.self_upd.progress.load(Ordering::Relaxed);
+                let total = self.self_upd.total.load(Ordering::Relaxed);
+                let frac = if total > 0 {
+                    (done as f32 / total as f32).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(t::ACCENT)
+                        .desired_height(14.0)
+                        .text(if total > 0 {
+                            format!("{} / {}", t::fmt_bytes(done), t::fmt_bytes(total))
+                        } else {
+                            format!("Скачано {}", t::fmt_bytes(done))
+                        }),
+                );
+            }
+
+            if let Some(path) = &self.self_upd.installer {
+                ui.add_space(8.0);
+                ui.label(
+                    RichText::new(format!("Установщик: {}", path.display()))
+                        .size(10.5)
+                        .color(t::FAINT),
+                );
+                ui.add_space(4.0);
+                if t::button(
+                    ui,
+                    Icon::Download,
+                    "Запустить установку",
+                    t::BtnKind::Primary,
+                )
+                .clicked()
+                {
+                    do_install = true;
+                }
+            }
+        });
+
+        if do_check {
+            self.check_self_update();
+        }
+        if do_download {
+            self.download_self_update();
+        }
+        if do_install {
+            self.run_self_installer();
+        }
+        if do_open {
+            if let Some(info) = &self.self_upd.info {
+                open_url(&info.page_url);
+            }
+        }
     }
 
     // ---------------- disk / programs ----------------
@@ -2278,6 +2640,256 @@ impl TuneForgeApp {
         }
     }
 
+    // ---------------- shredder ----------------
+
+    fn add_shred_paths(&mut self, paths: Vec<PathBuf>) {
+        if self.shred.busy {
+            return;
+        }
+        let (files, skipped) = shredder::collect_files(&paths);
+        self.shred.skipped += skipped;
+        for f in files {
+            if !self.shred.files.contains(&f) {
+                self.shred.files.push(f);
+            }
+        }
+    }
+
+    fn start_shred(&mut self) {
+        if self.shred.busy || self.shred.files.is_empty() {
+            return;
+        }
+        let total = self
+            .shred
+            .files
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        let files = self.shred.files.clone();
+        let control = shredder::ShredControl::new();
+        let done = control.done.clone();
+        let cancel = control.cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let report = shredder::shred(&files, &control);
+            let _ = tx.send(report);
+        });
+        self.shred.busy = true;
+        self.shred.total = total;
+        self.shred.done = done;
+        self.shred.cancel = cancel;
+        self.shred.rx = Some(rx);
+        self.shred.confirm = false;
+    }
+
+    fn shredder_page(&mut self, ui: &mut egui::Ui) {
+        let dropped: Vec<PathBuf> = ui.ctx().input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.add_shred_paths(dropped);
+        }
+        let busy = self.shred.busy;
+        let count = self.shred.files.len();
+        let total: u64 = self
+            .shred
+            .files
+            .iter()
+            .map(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            .sum();
+
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                if t::button(ui, Icon::Folder, "Выбрать файлы", t::BtnKind::Ghost).clicked()
+                {
+                    if let Some(paths) = rfd::FileDialog::new()
+                        .set_title("Файлы для безвозвратного удаления")
+                        .pick_files()
+                    {
+                        self.add_shred_paths(paths);
+                    }
+                }
+                if count > 0
+                    && t::button_colored(ui, Icon::Trash, "Уничтожить", t::BtnKind::Ghost, t::RED)
+                        .clicked()
+                {
+                    self.shred.confirm = true;
+                }
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if busy {
+                    ui.add(egui::Spinner::new().size(14.0).color(t::ACCENT));
+                    ui.label(RichText::new("Уничтожение…").size(11.5).color(t::MUTED));
+                } else if count > 0 {
+                    ui.label(
+                        RichText::new(format!("{count} файлов · {}", t::fmt_bytes(total)))
+                            .size(11.0)
+                            .color(t::MUTED),
+                    );
+                }
+            });
+        });
+        ui.add_space(12.0);
+
+        if busy {
+            let done = self.shred.done.load(Ordering::Relaxed);
+            let frac = if self.shred.total == 0 {
+                0.0
+            } else {
+                (done as f32 / self.shred.total as f32).clamp(0.0, 1.0)
+            };
+            t::card().show(ui, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "Перезаписано {} из {}",
+                        t::fmt_bytes(done),
+                        t::fmt_bytes(self.shred.total)
+                    ))
+                    .size(12.0)
+                    .color(t::TEXT),
+                );
+                ui.add_space(8.0);
+                ui.add(
+                    egui::ProgressBar::new(frac)
+                        .fill(t::ACCENT)
+                        .desired_height(14.0),
+                );
+                ui.add_space(8.0);
+                if t::button(ui, Icon::X, "Отмена", t::BtnKind::Ghost).clicked() {
+                    self.shred.cancel.store(true, Ordering::SeqCst);
+                }
+            });
+        } else if count == 0 {
+            t::card().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(28.0);
+                    ui.label(
+                        RichText::new("Перетащи файлы сюда")
+                            .font(t::bold(18.0))
+                            .color(t::TEXT),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Или нажми «Выбрать файлы». Содержимое будет перезаписано случайными данными и удалено.",
+                        )
+                        .size(11.5)
+                        .color(t::MUTED),
+                    );
+                    ui.add_space(28.0);
+                });
+            });
+        } else {
+            let mut remove = None;
+            t::card().show(ui, |ui| {
+                t::heading_icon(
+                    ui,
+                    Icon::Trash,
+                    "Файлы к уничтожению",
+                    "Будут перезаписаны один раз, переименованы и удалены",
+                );
+                ui.add_space(6.0);
+                for (i, path) in self.shred.files.iter().enumerate() {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.display().to_string());
+                    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(truncate(&name, 64)).size(12.0).color(t::TEXT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if t::button(ui, Icon::X, "", t::BtnKind::Link).clicked() {
+                                remove = Some(i);
+                            }
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(t::fmt_bytes(size)).size(10.5).color(t::MUTED));
+                        });
+                    });
+                    if i + 1 < count {
+                        t::divider(ui);
+                    }
+                }
+            });
+            if let Some(i) = remove {
+                self.shred.files.remove(i);
+            }
+        }
+
+        if self.shred.skipped > 0 {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("Папки и ссылки пропущены: {}", self.shred.skipped))
+                    .size(10.5)
+                    .color(t::FAINT),
+            );
+        }
+        ui.add_space(8.0);
+        ui.label(
+            RichText::new(
+                "Важно: на SSD и дисках с копированием при записи гарантировать физическую перезапись нельзя — используй полное шифрование диска для чувствительных данных.",
+            )
+            .size(10.5)
+            .color(t::FAINT),
+        );
+
+        if self.shred.confirm {
+            let mut cancel = false;
+            let mut confirm = false;
+            egui::Window::new("Безвозвратное удаление")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(420.0);
+                    ui.label(
+                        RichText::new(format!("Уничтожить файлов: {count}?"))
+                            .font(t::bold(16.0))
+                            .color(t::TEXT),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "Будет перезаписано {} случайными данными. Восстановление невозможно.",
+                            t::fmt_bytes(total)
+                        ))
+                        .size(11.5)
+                        .color(t::MUTED),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if t::button(ui, Icon::X, "Отмена", t::BtnKind::Ghost).clicked() {
+                            cancel = true;
+                        }
+                        if t::button_colored(
+                            ui,
+                            Icon::Trash,
+                            "Уничтожить",
+                            t::BtnKind::Ghost,
+                            t::RED,
+                        )
+                        .clicked()
+                        {
+                            confirm = true;
+                        }
+                    });
+                });
+            if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            if confirm {
+                self.start_shred();
+            } else if cancel {
+                self.shred.confirm = false;
+            }
+        }
+    }
+
+    // ---------------- programs ----------------
+
     fn programs_page(&mut self, ui: &mut egui::Ui) {
         if self.programs.apps.is_none() {
             self.programs.apps = Some(uninstaller::list_apps());
@@ -2672,6 +3284,64 @@ impl TuneForgeApp {
                     self.programs.apps = None;
                 }
                 Err(e) => self.notify(format!("Удаление «{name}»: {e}"), false),
+            }
+        }
+
+        // shredder channel
+        let mut sres = None;
+        if let Some(rx) = &self.shred.rx {
+            if let Ok(r) = rx.try_recv() {
+                sres = Some(r);
+            }
+        }
+        if let Some(rep) = sres {
+            self.shred.rx = None;
+            self.shred.busy = false;
+            let ok = rep.errors.is_empty();
+            let mut msg = format!(
+                "Уничтожено файлов: {} · {}",
+                rep.files,
+                t::fmt_bytes(rep.bytes)
+            );
+            if let Some(first) = rep.errors.first() {
+                msg.push_str(&format!(" · ошибок: {} ({first})", rep.errors.len()));
+            }
+            self.notify(msg, ok);
+            self.shred.files.clear();
+            self.shred.total = 0;
+            self.shred.done = Arc::new(AtomicU64::new(0));
+            self.shred.cancel = Arc::new(AtomicBool::new(false));
+            self.shred.skipped = 0;
+        }
+
+        // self-update channel
+        let mut smsg = None;
+        if let Some(rx) = &self.self_upd.rx {
+            if let Ok(m) = rx.try_recv() {
+                smsg = Some(m);
+            }
+        }
+        if let Some(m) = smsg {
+            self.self_upd.rx = None;
+            match m {
+                SelfUpdMsg::Checked(Ok(info)) => {
+                    self.self_upd.busy_check = false;
+                    self.self_upd.checked = true;
+                    self.self_upd.info = Some(info);
+                }
+                SelfUpdMsg::Checked(Err(e)) => {
+                    self.self_upd.busy_check = false;
+                    self.self_upd.error = Some(e);
+                }
+                SelfUpdMsg::Downloaded(Ok(path)) => {
+                    self.self_upd.downloading = false;
+                    self.self_upd.installer = Some(path);
+                    self.notify("Установщик скачан — можно запускать", true);
+                }
+                SelfUpdMsg::Downloaded(Err(e)) => {
+                    self.self_upd.downloading = false;
+                    self.notify(format!("Скачивание обновления: {e}"), false);
+                }
             }
         }
     }
