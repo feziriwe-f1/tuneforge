@@ -438,7 +438,7 @@ impl TuneForgeApp {
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(4.0);
             ui.label(
-                RichText::new("v0.6.0 · MIT License")
+                RichText::new("v0.6.1 · MIT License")
                     .size(10.0)
                     .color(t::FAINT),
             );
@@ -1947,7 +1947,7 @@ impl TuneForgeApp {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("TuneForge").font(t::bold(22.0)).color(t::TEXT));
                     ui.label(
-                        RichText::new("v0.6.0 · открытый проект · MIT License")
+                        RichText::new("v0.6.1 · открытый проект · MIT License")
                             .size(11.5)
                             .color(t::MUTED),
                     );
@@ -3065,6 +3065,14 @@ impl TuneForgeApp {
                     })
                     .size(11.5)
                     .color(t::MUTED),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Если приложение запущено, закрой его — иначе деинсталлятор может отменить удаление.",
+                    )
+                    .size(10.5)
+                    .color(t::YELLOW),
                 );
                 if !app.publisher.is_empty() {
                     ui.add_space(4.0);
