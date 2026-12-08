@@ -140,11 +140,11 @@ pub fn find_closeable(preset: GamePreset) -> Vec<Closeable> {
 }
 
 /// Kill target processes; never touches TuneForge itself.
-pub fn close_apps(preset: GamePreset) -> CloseReport {
-    close_matching(preset.targets())
+fn close_matching_owned(targets: &[String]) -> CloseReport {
+    close_matching(targets)
 }
 
-fn close_matching(targets: &[&str]) -> CloseReport {
+fn close_matching<S: AsRef<str>>(targets: &[S]) -> CloseReport {
     let mut report = CloseReport::default();
     if targets.is_empty() {
         return report;
@@ -158,7 +158,7 @@ fn close_matching(targets: &[&str]) -> CloseReport {
             continue;
         }
         let name = p.name().to_string_lossy().to_lowercase();
-        if targets.contains(&name.as_str()) {
+        if targets.iter().any(|t| t.as_ref() == name) {
             let mem = p.memory();
             if p.kill() {
                 closed.insert(name);
@@ -177,7 +177,22 @@ fn close_matching(targets: &[&str]) -> CloseReport {
 
 /// Apply system tweaks and optionally close background apps for the preset.
 pub fn apply_game_mode(preset: GamePreset, close: bool) -> Result<String, String> {
+    let names: Vec<String> = if close {
+        preset.targets().iter().map(|s| (*s).to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    apply_game_mode_selected(preset, &names)
+}
+
+/// Same as [`apply_game_mode`], but closes exactly the given executable names.
+/// The confirmation dialog lets the user uncheck individual apps.
+pub fn apply_game_mode_selected(
+    preset: GamePreset,
+    close_names: &[String],
+) -> Result<String, String> {
     let mut notes: Vec<String> = Vec::new();
+    notes.push(format!("Режим «{}»", preset.label()));
     set_game_mode(true).map_err(|e| format!("Игровой режим: {e}"))?;
     notes.push("Game Mode включён".to_string());
     set_game_dvr(false).map_err(|e| format!("Game DVR: {e}"))?;
@@ -193,8 +208,8 @@ pub fn apply_game_mode(preset: GamePreset, close: bool) -> Result<String, String
             Err(e) => notes.push(format!("план не изменён ({e})")),
         }
     }
-    if close {
-        let rep = close_apps(preset);
+    if !close_names.is_empty() {
+        let rep = close_named(close_names);
         if !rep.closed.is_empty() {
             notes.push(format!(
                 "закрыто: {} · {} RAM",
@@ -202,13 +217,18 @@ pub fn apply_game_mode(preset: GamePreset, close: bool) -> Result<String, String
                 crate::theme::fmt_bytes(rep.freed)
             ));
         } else {
-            notes.push("фоновых приложений не найдено".into());
+            notes.push("выбранные приложения не запущены".into());
         }
         if !rep.failed.is_empty() {
             notes.push(format!("не удалось закрыть: {}", rep.failed.join(", ")));
         }
     }
     Ok(notes.join(" · "))
+}
+
+fn close_named(names: &[String]) -> CloseReport {
+    let targets: Vec<String> = names.iter().map(|n| n.to_lowercase()).collect();
+    close_matching_owned(&targets)
 }
 
 fn read_dword(path: &str, field: &str) -> Option<u32> {
@@ -476,7 +496,7 @@ mod tests {
     #[test]
     fn system_preset_never_closes_anything() {
         assert!(find_closeable(GamePreset::System).is_empty());
-        let rep = close_apps(GamePreset::System);
+        let rep = close_matching(GamePreset::System.targets());
         assert!(rep.closed.is_empty());
         assert!(rep.failed.is_empty());
         assert_eq!(rep.freed, 0);

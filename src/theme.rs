@@ -575,9 +575,44 @@ pub fn sparkline(ui: &mut Ui, size: Vec2, data: &[f32], color: Color32) {
     p.add(Shape::line(pts, Stroke::new(1.6_f32, color)));
 }
 
+/// Square check mark used by selectable lists in confirmation dialogs.
+pub fn check(ui: &mut Ui, on: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+    let p = ui.painter();
+    let accent = accent();
+    let border = if on { accent } else { FAINT };
+    p.rect_filled(
+        rect,
+        Rounding::same(4.0),
+        if on {
+            accent.gamma_multiply(0.22)
+        } else {
+            Color32::TRANSPARENT
+        },
+    );
+    p.rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.2_f32, border));
+    if on {
+        p.line_segment(
+            [
+                rect.left_top() + Vec2::new(3.6, 8.2),
+                rect.left_top() + Vec2::new(6.6, 11.4),
+            ],
+            Stroke::new(1.8_f32, accent),
+        );
+        p.line_segment(
+            [
+                rect.left_top() + Vec2::new(6.6, 11.4),
+                rect.left_top() + Vec2::new(12.4, 4.8),
+            ],
+            Stroke::new(1.8_f32, accent),
+        );
+    }
+    resp
+}
+
 /// Sidebar item: vector icon + label, pill background when selected / hovered.
 pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Response {
-    let height = 34.0;
+    let height = 32.0;
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let hover = ui.ctx().animate_bool(resp.id, resp.hovered());
@@ -605,18 +640,18 @@ pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Respons
     } else {
         MUTED
     };
-    let icon_center = rect.left_center() + Vec2::new(21.0, 0.0);
+    let icon_center = rect.left_center() + Vec2::new(20.0, 0.0);
     icons::paint(
         p,
-        egui::Rect::from_center_size(icon_center, Vec2::splat(16.0)),
+        egui::Rect::from_center_size(icon_center, Vec2::splat(15.0)),
         icon,
         fg,
     );
     p.text(
-        rect.left_center() + Vec2::new(40.0, 0.0),
+        rect.left_center() + Vec2::new(38.0, 0.0),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(13.0),
+        FontId::proportional(12.5),
         fg,
     );
     resp

@@ -11,6 +11,7 @@ use crate::cleaner::{self, Category, CleanReport, ScanResult};
 use crate::diskusage::{self, FolderSlice};
 use crate::icons::{self, Icon};
 use crate::optimize::{self, PowerPlan};
+use crate::privacy;
 use crate::report;
 use crate::selfupdate::{self, ReleaseInfo};
 use crate::settings::{self, Settings};
@@ -29,6 +30,7 @@ use egui::{
 enum Page {
     Dashboard,
     Cleanup,
+    Privacy,
     Optimize,
     Disk,
     Files,
@@ -46,6 +48,7 @@ impl Page {
         match self {
             Page::Dashboard => Icon::Gauge,
             Page::Cleanup => Icon::Sparkles,
+            Page::Privacy => Icon::Shield,
             Page::Optimize => Icon::Chip,
             Page::Disk => Icon::Disk,
             Page::Files => Icon::Folder,
@@ -62,6 +65,7 @@ impl Page {
         match self {
             Page::Dashboard => "Обзор",
             Page::Cleanup => "Очистка",
+            Page::Privacy => "Приватность",
             Page::Optimize => "Оптимизация",
             Page::Disk => "Диск",
             Page::Files => "Файлы",
@@ -78,6 +82,7 @@ impl Page {
         match self {
             Page::Dashboard => "Состояние системы в реальном времени",
             Page::Cleanup => "Безопасная очистка мусора — всё уходит в Корзину",
+            Page::Privacy => "Следы, рекламный ID и подсказки Windows",
             Page::Optimize => "Игровой режим, питание и быстродействие системы",
             Page::Disk => "Какие папки занимают место на диске C:",
             Page::Files => "Крупные файлы и дубликаты на диске",
@@ -153,6 +158,17 @@ struct DiskState {
     total: u64,
 }
 
+struct PrivacyState {
+    scan: Option<privacy::Scan>,
+    selected: HashSet<privacy::Action>,
+    scan_rx: Option<mpsc::Receiver<privacy::Scan>>,
+    clean_rx: Option<mpsc::Receiver<privacy::Report>>,
+    pending: bool,
+    last_report: Option<privacy::Report>,
+    ads_off: bool,
+    suggestions_off: bool,
+}
+
 struct ProgramsState {
     apps: Option<Vec<InstalledApp>>,
     filter: String,
@@ -182,6 +198,7 @@ struct OptimizeState {
     rx: Option<mpsc::Receiver<(String, Result<String, String>)>>,
     pending_mode: Option<optimize::GamePreset>,
     pending_close: Vec<optimize::Closeable>,
+    pending_selected: HashSet<String>,
 }
 
 struct ShredState {
@@ -240,6 +257,7 @@ pub struct TuneForgeApp {
     files: FilesState,
     startup: StartupState,
     disk: DiskState,
+    privacy: PrivacyState,
     programs: ProgramsState,
     updates: UpdatesState,
     optimize: OptimizeState,
@@ -309,6 +327,22 @@ impl TuneForgeApp {
                 used: 0,
                 total: 0,
             },
+            privacy: PrivacyState {
+                scan: None,
+                selected: [
+                    privacy::Action::Recent,
+                    privacy::Action::Thumbs,
+                    privacy::Action::Dns,
+                ]
+                .into_iter()
+                .collect(),
+                scan_rx: None,
+                clean_rx: None,
+                pending: false,
+                last_report: None,
+                ads_off: privacy::ads_disabled(),
+                suggestions_off: privacy::suggestions_disabled(),
+            },
             programs: ProgramsState {
                 apps: None,
                 filter: String::new(),
@@ -336,6 +370,7 @@ impl TuneForgeApp {
                 rx: None,
                 pending_mode: None,
                 pending_close: Vec::new(),
+                pending_selected: HashSet::new(),
             },
             shred: ShredState {
                 files: Vec::new(),
@@ -407,7 +442,7 @@ impl TuneForgeApp {
                 );
             });
         });
-        let nav_height = (ui.available_height() - 150.0).max(160.0);
+        let nav_height = (ui.available_height() - 112.0).max(150.0);
         ScrollArea::vertical()
             .max_height(nav_height)
             .auto_shrink([false, true])
@@ -424,6 +459,7 @@ impl TuneForgeApp {
                 for p in [
                     Page::Dashboard,
                     Page::Cleanup,
+                    Page::Privacy,
                     Page::Optimize,
                     Page::Disk,
                     Page::Files,
@@ -455,7 +491,7 @@ impl TuneForgeApp {
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(2.0);
             ui.label(
-                RichText::new("v0.8.0 · MIT License")
+                RichText::new("v0.9.0 · MIT License")
                     .size(10.0)
                     .color(t::FAINT),
             );
@@ -519,6 +555,7 @@ impl TuneForgeApp {
                 match self.page {
                     Page::Dashboard => self.dashboard(ui),
                     Page::Cleanup => self.cleanup_page(ui),
+                    Page::Privacy => self.privacy_page(ui),
                     Page::Optimize => self.optimize_page(ui),
                     Page::Disk => self.disk_page(ui),
                     Page::Files => self.files_page(ui),
@@ -1415,6 +1452,416 @@ impl TuneForgeApp {
         });
     }
 
+    // ---------------- privacy ----------------
+
+    fn start_privacy_scan(&mut self) {
+        if self.privacy.scan_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(privacy::scan());
+        });
+        self.privacy.scan_rx = Some(rx);
+    }
+
+    fn start_privacy_clean(&mut self, actions: Vec<privacy::Action>) {
+        if self.privacy.clean_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(privacy::clean(&actions));
+        });
+        self.privacy.clean_rx = Some(rx);
+    }
+
+    fn privacy_page(&mut self, ui: &mut egui::Ui) {
+        if self.privacy.scan.is_none() && self.privacy.scan_rx.is_none() {
+            self.start_privacy_scan();
+        }
+        let scan = self.privacy.scan.clone().unwrap_or_default();
+        let selected = self.privacy.selected.clone();
+        let scanning = self.privacy.scan_rx.is_some();
+        let cleaning = self.privacy.clean_rx.is_some();
+        let mut rescan = false;
+        let mut clean_click = false;
+        let mut toggle: Option<privacy::Action> = None;
+
+        t::card().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    t::heading_icon(
+                        ui,
+                        Icon::Shield,
+                        "Приватность",
+                        "Локальные следы без телеметрии и облака",
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let enabled = !selected.is_empty() && !scanning && !cleaning;
+                    ui.add_enabled_ui(enabled, |ui| {
+                        if t::button(ui, Icon::Shield, "Очистить", t::BtnKind::Primary)
+                            .clicked()
+                        {
+                            clean_click = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let mut rescan_clicked = false;
+                    ui.add_enabled_ui(!scanning && !cleaning, |ui| {
+                        if t::button(ui, Icon::Refresh, "Пересканировать", t::BtnKind::Ghost)
+                            .clicked()
+                        {
+                            rescan_clicked = true;
+                        }
+                    });
+                    if rescan_clicked {
+                        rescan = true;
+                    }
+                    if scanning || cleaning {
+                        ui.add(egui::Spinner::new().size(14.0).color(t::accent()));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if scanning {
+                        "Сканирую…".to_string()
+                    } else {
+                        format!("{} файлов · {}", scan.file_count(), t::fmt_bytes(scan.bytes()))
+                    })
+                    .font(t::bold(20.0))
+                    .color(t::accent()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    t::pill(ui, "удаление в Корзину", t::GREEN);
+                });
+            });
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "Недавние документы и эскизы перемещаются в Корзину. DNS-кэш и буфер очищаются сразу, без возможности отмены.",
+                )
+                .size(11.0)
+                .color(t::MUTED),
+            );
+            if let Some(rep) = &self.privacy.last_report {
+                ui.add_space(10.0);
+                let ok = rep.errors == 0;
+                egui::Frame::none()
+                    .fill(if ok {
+                        t::GREEN.gamma_multiply(0.10)
+                    } else {
+                        t::YELLOW.gamma_multiply(0.10)
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if ok {
+                            t::GREEN.gamma_multiply(0.35)
+                        } else {
+                            t::YELLOW.gamma_multiply(0.35)
+                        },
+                    ))
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                    .show(ui, |ui| {
+                        let mut text = format!(
+                            "Удалено {} файлов · освобождено {}",
+                            rep.deleted_files,
+                            t::fmt_bytes(rep.freed_bytes)
+                        );
+                        if !rep.notes.is_empty() {
+                            text.push_str(" · ");
+                            text.push_str(&rep.notes.join(" · "));
+                        }
+                        if rep.errors > 0 {
+                            text.push_str(&format!(" · ошибок: {}", rep.errors));
+                        }
+                        ui.label(RichText::new(text).size(11.5).color(t::TEXT));
+                    });
+            }
+        });
+
+        ui.add_space(10.0);
+        t::card().show(ui, |ui| {
+            t::heading_icon(
+                ui,
+                Icon::Shield,
+                "Что очистить",
+                "Выбери категории — по умолчанию отмечены безопасные",
+            );
+            ui.add_space(6.0);
+            for (i, action) in privacy::Action::ALL.iter().enumerate() {
+                if i > 0 {
+                    t::divider(ui);
+                }
+                let on = selected.contains(action);
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(action.title()).size(13.0).color(t::TEXT));
+                        let detail = match action {
+                            privacy::Action::Recent => format!(
+                                "{} · {}",
+                                action.desc(),
+                                if scan.recent_files > 0 {
+                                    format!(
+                                        "{} файлов, {}",
+                                        scan.recent_files,
+                                        t::fmt_bytes(scan.recent_bytes)
+                                    )
+                                } else {
+                                    "не найдено".to_string()
+                                }
+                            ),
+                            privacy::Action::Thumbs => format!(
+                                "{} · {}",
+                                action.desc(),
+                                if scan.thumb_files > 0 {
+                                    format!(
+                                        "{} файлов, {}",
+                                        scan.thumb_files,
+                                        t::fmt_bytes(scan.thumb_bytes)
+                                    )
+                                } else {
+                                    "не найдено".to_string()
+                                }
+                            ),
+                            privacy::Action::Dns => {
+                                format!("{} · Windows покажет UAC", action.desc())
+                            }
+                            privacy::Action::Clipboard => {
+                                format!("{} · выполняется сразу", action.desc())
+                            }
+                        };
+                        ui.label(RichText::new(detail).size(10.8).color(t::FAINT));
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let label = if on { "Убрать" } else { "Выбрать" };
+                        if t::button(ui, Icon::Gear, label, t::BtnKind::Ghost).clicked() {
+                            toggle = Some(*action);
+                        }
+                        t::pill(
+                            ui,
+                            if on {
+                                "выбрано"
+                            } else {
+                                "пропущено"
+                            },
+                            if on { t::GREEN } else { t::MUTED },
+                        );
+                    });
+                });
+            }
+        });
+
+        ui.add_space(10.0);
+        let mut ad_click = false;
+        let mut sug_click = false;
+        t::card().show(ui, |ui| {
+            t::heading_icon(
+                ui,
+                Icon::Gear,
+                "Реклама и подсказки",
+                "Настройки текущего пользователя, обратимы в любой момент",
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Рекламный ID").size(13.0).color(t::TEXT));
+                    ui.label(
+                        RichText::new("Используется приложениями для персонализации рекламы")
+                            .size(10.8)
+                            .color(t::FAINT),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if t::button(
+                        ui,
+                        Icon::Gear,
+                        if self.privacy.ads_off {
+                            "Включить"
+                        } else {
+                            "Отключить"
+                        },
+                        t::BtnKind::Ghost,
+                    )
+                    .clicked()
+                    {
+                        ad_click = true;
+                    }
+                    t::pill(
+                        ui,
+                        if self.privacy.ads_off {
+                            "отключён"
+                        } else {
+                            "включён"
+                        },
+                        if self.privacy.ads_off {
+                            t::GREEN
+                        } else {
+                            t::MUTED
+                        },
+                    );
+                });
+            });
+            t::divider(ui);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Подсказки в Пуске").size(13.0).color(t::TEXT));
+                    ui.label(
+                        RichText::new("Рекомендации, промо и «советы» Windows в меню Пуск")
+                            .size(10.8)
+                            .color(t::FAINT),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if t::button(
+                        ui,
+                        Icon::Gear,
+                        if self.privacy.suggestions_off {
+                            "Включить"
+                        } else {
+                            "Отключить"
+                        },
+                        t::BtnKind::Ghost,
+                    )
+                    .clicked()
+                    {
+                        sug_click = true;
+                    }
+                    t::pill(
+                        ui,
+                        if self.privacy.suggestions_off {
+                            "отключены"
+                        } else {
+                            "включены"
+                        },
+                        if self.privacy.suggestions_off {
+                            t::GREEN
+                        } else {
+                            t::MUTED
+                        },
+                    );
+                });
+            });
+        });
+
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new(
+                "Изменения рекламного ID и подсказок применяются сразу и не требуют прав администратора. TuneForge не отправляет данные в сеть.",
+            )
+            .size(10.5)
+            .color(t::FAINT),
+        );
+
+        if rescan {
+            self.start_privacy_scan();
+        }
+        if let Some(action) = toggle {
+            if self.privacy.selected.contains(&action) {
+                self.privacy.selected.remove(&action);
+            } else {
+                self.privacy.selected.insert(action);
+            }
+        }
+        if ad_click {
+            let off = !self.privacy.ads_off;
+            match privacy::set_ads_disabled(off) {
+                Ok(()) => {
+                    self.privacy.ads_off = off;
+                    self.notify(
+                        if off {
+                            "Рекламный ID отключён"
+                        } else {
+                            "Рекламный ID включён"
+                        },
+                        true,
+                    );
+                }
+                Err(e) => self.notify(e, false),
+            }
+        }
+        if sug_click {
+            let off = !self.privacy.suggestions_off;
+            match privacy::set_suggestions_disabled(off) {
+                Ok(()) => {
+                    self.privacy.suggestions_off = off;
+                    self.notify(
+                        if off {
+                            "Подсказки Windows отключены"
+                        } else {
+                            "Подсказки Windows включены"
+                        },
+                        true,
+                    );
+                }
+                Err(e) => self.notify(e, false),
+            }
+        }
+        if clean_click {
+            self.privacy.pending = true;
+        }
+
+        if self.privacy.pending {
+            let chosen: Vec<privacy::Action> = privacy::Action::ALL
+                .iter()
+                .copied()
+                .filter(|a| self.privacy.selected.contains(a))
+                .collect();
+            let mut cancel = false;
+            let mut confirm = false;
+            egui::Window::new("Очистить личные данные?")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(430.0);
+                    ui.label(
+                        RichText::new(format!("Выбрано категорий: {}", chosen.len()))
+                            .font(t::bold(15.0))
+                            .color(t::TEXT),
+                    );
+                    ui.add_space(6.0);
+                    for action in &chosen {
+                        ui.label(
+                            RichText::new(format!("• {}", action.title()))
+                                .size(11.5)
+                                .color(t::MUTED),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(
+                            "Недавние документы и эскизы можно восстановить из Корзины. Сброс DNS и очистка буфера необратимы; для DNS Windows покажет запрос UAC.",
+                        )
+                        .size(10.5)
+                        .color(t::YELLOW),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        if t::button(ui, Icon::X, "Отмена", t::BtnKind::Ghost).clicked() {
+                            cancel = true;
+                        }
+                        if t::button(ui, Icon::Shield, "Очистить", t::BtnKind::Primary).clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+            if confirm {
+                self.privacy.pending = false;
+                self.start_privacy_clean(chosen);
+            } else if cancel {
+                self.privacy.pending = false;
+            }
+        }
+    }
+
     // ---------------- optimize ----------------
 
     fn refresh_optimize(&mut self) {
@@ -1563,17 +2010,28 @@ impl TuneForgeApp {
             } else {
                 self.optimize.pending_mode = Some(preset);
                 self.optimize.pending_close = optimize::find_closeable(preset);
+                self.optimize.pending_selected = self
+                    .optimize
+                    .pending_close
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect();
             }
         }
         if profile_click {
             let preset = optimize::GamePreset::Balanced;
             self.optimize.pending_mode = Some(preset);
             self.optimize.pending_close = optimize::find_closeable(preset);
+            self.optimize.pending_selected = self
+                .optimize
+                .pending_close
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
         }
 
         if let Some(preset) = self.optimize.pending_mode {
-            let close_count = self.optimize.pending_close.len();
-            let ram: u64 = self.optimize.pending_close.iter().map(|c| c.memory).sum();
+            let mut selected = self.optimize.pending_selected.clone();
             let mut cancel = false;
             let mut confirm = false;
             egui::Window::new("Включить игровой режим?")
@@ -1581,14 +2039,27 @@ impl TuneForgeApp {
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ui.ctx(), |ui| {
-                    ui.set_width(440.0);
+                    ui.set_width(460.0);
                     ui.label(
                         RichText::new(format!("Режим «{}»", preset.label()))
                             .font(t::bold(16.0))
                             .color(t::TEXT),
                     );
-                    ui.add_space(6.0);
-                    if close_count == 0 {
+                    ui.add_space(4.0);
+                    let chosen_count = self
+                        .optimize
+                        .pending_close
+                        .iter()
+                        .filter(|c| selected.contains(&c.name))
+                        .count();
+                    let chosen_ram: u64 = self
+                        .optimize
+                        .pending_close
+                        .iter()
+                        .filter(|c| selected.contains(&c.name))
+                        .map(|c| c.memory)
+                        .sum();
+                    if self.optimize.pending_close.is_empty() {
                         ui.label(
                             RichText::new(
                                 "Запущенных браузеров и фоновых приложений не найдено — применятся только системные настройки.",
@@ -1599,36 +2070,62 @@ impl TuneForgeApp {
                     } else {
                         ui.label(
                             RichText::new(format!(
-                                "Будет закрыто приложений: {close_count} · освободится ~{} RAM",
-                                t::fmt_bytes(ram)
+                                "Закроется приложений: {chosen_count} · освободится ~{} RAM",
+                                t::fmt_bytes(chosen_ram)
                             ))
                             .size(11.5)
                             .color(t::MUTED),
                         );
-                        ui.add_space(6.0);
-                        for c in self.optimize.pending_close.iter().take(8) {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(&c.name).size(11.0).color(t::TEXT));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(t::fmt_bytes(c.memory))
-                                            .size(10.5)
-                                            .color(t::FAINT),
-                                    );
-                                });
+                        ui.horizontal(|ui| {
+                            if t::button(ui, Icon::X, "Снять все", t::BtnKind::Link).clicked() {
+                                selected.clear();
+                            }
+                            if t::button(ui, Icon::Bolt, "Выбрать все", t::BtnKind::Link).clicked()
+                            {
+                                selected = self
+                                    .optimize
+                                    .pending_close
+                                    .iter()
+                                    .map(|c| c.name.clone())
+                                    .collect();
+                            }
+                        });
+                        ui.add_space(8.0);
+                        egui::ScrollArea::vertical()
+                            .max_height(170.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for c in self.optimize.pending_close.iter() {
+                                    let on = selected.contains(&c.name);
+                                    ui.horizontal(|ui| {
+                                        if t::check(ui, on).clicked() {
+                                            if on {
+                                                selected.remove(&c.name);
+                                            } else {
+                                                selected.insert(c.name.clone());
+                                            }
+                                        }
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(&c.name).size(11.2).color(t::TEXT),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(t::fmt_bytes(c.memory))
+                                                        .size(10.5)
+                                                        .color(t::FAINT),
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
                             });
-                        }
-                        if close_count > 8 {
-                            ui.label(
-                                RichText::new(format!("и ещё {}", close_count - 8))
-                                    .size(10.5)
-                                    .color(t::FAINT),
-                            );
-                        }
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Несохранённые вкладки и данные приложений будут потеряны.",
+                                "Сними галочку, чтобы оставить приложение открытым. Несохранённые вкладки закрытых программ будут потеряны.",
                             )
                             .size(10.5)
                             .color(t::YELLOW),
@@ -1648,15 +2145,19 @@ impl TuneForgeApp {
             if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
                 cancel = true;
             }
+            self.optimize.pending_selected = selected.clone();
             if confirm {
+                let names: Vec<String> = selected.into_iter().collect();
                 self.optimize.pending_mode = None;
                 self.optimize.pending_close.clear();
+                self.optimize.pending_selected.clear();
                 self.opt_start("Игровой режим", move || {
-                    optimize::apply_game_mode(preset, true)
+                    optimize::apply_game_mode_selected(preset, &names)
                 });
             } else if cancel {
                 self.optimize.pending_mode = None;
                 self.optimize.pending_close.clear();
+                self.optimize.pending_selected.clear();
             }
         }
 
@@ -2293,7 +2794,7 @@ impl TuneForgeApp {
                 ui.vertical(|ui| {
                     ui.label(RichText::new("TuneForge").font(t::bold(22.0)).color(t::TEXT));
                     ui.label(
-                        RichText::new("v0.8.0 · открытый проект · MIT License")
+                        RichText::new("v0.9.0 · открытый проект · MIT License")
                             .size(11.5)
                             .color(t::MUTED),
                     );
@@ -3498,6 +3999,43 @@ impl TuneForgeApp {
     }
 
     fn poll(&mut self) {
+        // privacy scan / clean channels
+        let mut pscan = None;
+        if let Some(rx) = &self.privacy.scan_rx {
+            if let Ok(v) = rx.try_recv() {
+                pscan = Some(v);
+            }
+        }
+        if let Some(v) = pscan {
+            self.privacy.scan = Some(v);
+            self.privacy.scan_rx = None;
+        }
+        let mut pclean = None;
+        if let Some(rx) = &self.privacy.clean_rx {
+            if let Ok(v) = rx.try_recv() {
+                pclean = Some(v);
+            }
+        }
+        if let Some(rep) = pclean {
+            let mut msg = format!(
+                "Приватность: удалено {} файлов · {}",
+                rep.deleted_files,
+                t::fmt_bytes(rep.freed_bytes)
+            );
+            if !rep.notes.is_empty() {
+                msg.push_str(" · ");
+                msg.push_str(&rep.notes.join(" · "));
+            }
+            if rep.errors > 0 {
+                msg.push_str(&format!(" · ошибок: {}", rep.errors));
+            }
+            let ok = rep.errors == 0;
+            self.privacy.last_report = Some(rep);
+            self.privacy.clean_rx = None;
+            self.notify(msg, ok);
+            self.start_privacy_scan();
+        }
+
         // cleanup channel
         let mut msgs = Vec::new();
         if let Some(rx) = &self.clean.rx {

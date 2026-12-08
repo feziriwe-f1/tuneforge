@@ -10,6 +10,7 @@ mod diskusage;
 mod elevate;
 mod icons;
 mod optimize;
+mod privacy;
 mod report;
 mod selfupdate;
 mod settings;
