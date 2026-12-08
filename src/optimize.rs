@@ -16,6 +16,7 @@ const GAME_CONFIG: &str = r"Software\Microsoft\Windows\CurrentVersion\GameConfig
 const VISUAL_FX: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects";
 const MOUSE: &str = r"Control Panel\Mouse";
 const SYSTEM_RESTORE: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore";
+const POWER_SCHEMES: &str = r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
 
 pub const HIGH_PERFORMANCE: &str = "8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c";
 pub const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
@@ -24,6 +25,186 @@ pub const BALANCED: &str = "381b4222-f694-41f0-9685-ff5bb260df2e";
 pub struct PowerPlan {
     pub guid: String,
     pub name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GamePreset {
+    System,
+    Balanced,
+    Max,
+}
+
+impl GamePreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            GamePreset::System => "Только система",
+            GamePreset::Balanced => "Экономный",
+            GamePreset::Max => "Максимальный",
+        }
+    }
+    pub fn desc(self) -> &'static str {
+        match self {
+            GamePreset::System => {
+                "Игровой режим, DVR/Game Bar и план питания — без закрытия программ"
+            }
+            GamePreset::Balanced => "Дополнительно закрывает браузеры, чтобы освободить память",
+            GamePreset::Max => "Браузеры, мессенджеры и игровые лаунчеры — максимум свободной RAM",
+        }
+    }
+    pub fn targets(self) -> &'static [&'static str] {
+        match self {
+            GamePreset::System => &[],
+            GamePreset::Balanced => BROWSERS,
+            GamePreset::Max => MAX_TARGETS,
+        }
+    }
+}
+
+const BROWSERS: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "yandex.exe",
+    "browser.exe",
+    "chromium.exe",
+    "arc.exe",
+];
+
+const MAX_TARGETS: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "brave.exe",
+    "opera.exe",
+    "vivaldi.exe",
+    "yandex.exe",
+    "browser.exe",
+    "chromium.exe",
+    "arc.exe",
+    "discord.exe",
+    "telegram.exe",
+    "whatsapp.exe",
+    "spotify.exe",
+    "slack.exe",
+    "teams.exe",
+    "ms-teams.exe",
+    "steam.exe",
+    "epicgameslauncher.exe",
+    "battle.net.exe",
+    "origin.exe",
+    "eadesktop.exe",
+    "curseforge.exe",
+    "skype.exe",
+];
+
+#[derive(Clone)]
+pub struct Closeable {
+    pub name: String,
+    pub memory: u64,
+}
+
+#[derive(Default)]
+pub struct CloseReport {
+    pub closed: Vec<String>,
+    pub freed: u64,
+    pub failed: Vec<String>,
+}
+
+/// Group currently running target processes by executable name.
+pub fn find_closeable(preset: GamePreset) -> Vec<Closeable> {
+    if preset.targets().is_empty() {
+        return Vec::new();
+    }
+    let mut sys = sysinfo::System::new_all();
+    sys.refresh_all();
+    let me = std::process::id();
+    let mut map: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    for (pid, p) in sys.processes() {
+        if pid.as_u32() == me {
+            continue;
+        }
+        let name = p.name().to_string_lossy().to_lowercase();
+        if preset.targets().contains(&name.as_str()) {
+            *map.entry(name).or_insert(0) += p.memory();
+        }
+    }
+    let mut items: Vec<Closeable> = map
+        .into_iter()
+        .map(|(name, memory)| Closeable { name, memory })
+        .collect();
+    items.sort_by(|a, b| b.memory.cmp(&a.memory));
+    items
+}
+
+/// Kill target processes; never touches TuneForge itself.
+pub fn close_apps(preset: GamePreset) -> CloseReport {
+    let mut report = CloseReport::default();
+    if preset.targets().is_empty() {
+        return report;
+    }
+    let mut sys = sysinfo::System::new_all();
+    sys.refresh_all();
+    let me = std::process::id();
+    let mut closed = std::collections::HashSet::new();
+    for (pid, p) in sys.processes() {
+        if pid.as_u32() == me {
+            continue;
+        }
+        let name = p.name().to_string_lossy().to_lowercase();
+        if preset.targets().contains(&name.as_str()) {
+            let mem = p.memory();
+            if p.kill() {
+                closed.insert(name);
+                report.freed += mem;
+            } else {
+                report.failed.push(name);
+            }
+        }
+    }
+    report.closed = closed.into_iter().collect();
+    report.closed.sort();
+    report.failed.sort();
+    report.failed.dedup();
+    report
+}
+
+/// Apply system tweaks and optionally close background apps for the preset.
+pub fn apply_game_mode(preset: GamePreset, close: bool) -> Result<String, String> {
+    let mut notes: Vec<String> = Vec::new();
+    set_game_mode(true).map_err(|e| format!("Игровой режим: {e}"))?;
+    notes.push("Game Mode включён".to_string());
+    set_game_dvr(false).map_err(|e| format!("Game DVR: {e}"))?;
+    notes.push("DVR отключён".to_string());
+    set_game_bar(false).map_err(|e| format!("Game Bar: {e}"))?;
+    notes.push("Game Bar отключён".to_string());
+    let high = active_plan()
+        .map(|p| p.guid.eq_ignore_ascii_case(HIGH_PERFORMANCE))
+        .unwrap_or(false);
+    if !high {
+        match set_plan(HIGH_PERFORMANCE) {
+            Ok(()) => notes.push("план: высокая производительность".into()),
+            Err(e) => notes.push(format!("план не изменён ({e})")),
+        }
+    }
+    if close {
+        let rep = close_apps(preset);
+        if !rep.closed.is_empty() {
+            notes.push(format!(
+                "закрыто: {} · {} RAM",
+                rep.closed.join(", "),
+                crate::theme::fmt_bytes(rep.freed)
+            ));
+        } else {
+            notes.push("фоновых приложений не найдено".into());
+        }
+        if !rep.failed.is_empty() {
+            notes.push(format!("не удалось закрыть: {}", rep.failed.join(", ")));
+        }
+    }
+    Ok(notes.join(" · "))
 }
 
 fn read_dword(path: &str, field: &str) -> Option<u32> {
@@ -65,6 +246,14 @@ fn read_hklm_dword(path: &str, field: &str) -> Option<u32> {
         .open_subkey_with_flags(path, KEY_READ)
         .ok()?;
     key.get_value::<u32, _>(field).ok()
+}
+
+fn read_hklm_string(path: &str, field: &str) -> Option<String> {
+    use winreg::enums::HKEY_LOCAL_MACHINE;
+    let key = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(path, KEY_READ)
+        .ok()?;
+    key.get_value::<String, _>(field).ok()
 }
 
 // ---------------- Game Mode ----------------
@@ -145,6 +334,17 @@ fn friendly_plan_name(guid: &str) -> &'static str {
 }
 
 pub fn active_plan() -> Option<PowerPlan> {
+    // Fast path: the active scheme GUID lives in the registry, so page refreshes
+    // do not spawn powercfg every frame. Fall back to the command if absent.
+    if let Some(guid) = read_hklm_string(POWER_SCHEMES, "ActivePowerScheme") {
+        let guid = guid.trim().to_string();
+        if guid.len() == 36 {
+            return Some(PowerPlan {
+                name: friendly_plan_name(&guid).to_string(),
+                guid,
+            });
+        }
+    }
     let out = Command::new("powercfg")
         .arg("/getactivescheme")
         .output()
@@ -223,22 +423,6 @@ pub fn create_restore_point() -> Result<String, String> {
 
 // ---------------- Profiles ----------------
 
-/// Game profile: Game Mode on, background recording off, high-performance plan.
-pub fn apply_game_profile() -> Result<String, String> {
-    let mut notes: Vec<String> = Vec::new();
-    set_game_mode(true).map_err(|e| format!("Игровой режим: {e}"))?;
-    notes.push("игровой режим включён".to_string());
-    set_game_dvr(false).map_err(|e| format!("Game DVR: {e}"))?;
-    notes.push("запись DVR отключена".to_string());
-    set_game_bar(false).map_err(|e| format!("Game Bar: {e}"))?;
-    notes.push("Game Bar отключён".to_string());
-    match set_plan(HIGH_PERFORMANCE) {
-        Ok(()) => notes.push("план питания: высокая производительность".into()),
-        Err(e) => notes.push(format!("план питания не изменён ({e})")),
-    }
-    Ok(notes.join(" · "))
-}
-
 /// Back to Windows defaults: Game Mode on, DVR on, Game Bar on, mouse accel on,
 /// default visuals, balanced plan.
 pub fn reset_defaults() -> Result<String, String> {
@@ -274,5 +458,23 @@ mod tests {
         let plan = parse_plan(text).expect("plan");
         assert_eq!(plan.guid, HIGH_PERFORMANCE);
         assert_eq!(plan.name, "Высокая производительность");
+    }
+
+    #[test]
+    fn presets_have_expected_targets() {
+        assert!(GamePreset::System.targets().is_empty());
+        assert!(GamePreset::Balanced.targets().contains(&"chrome.exe"));
+        assert!(!GamePreset::Balanced.targets().contains(&"discord.exe"));
+        assert!(GamePreset::Max.targets().contains(&"discord.exe"));
+        assert!(GamePreset::Max.targets().contains(&"chrome.exe"));
+    }
+
+    #[test]
+    fn system_preset_never_closes_anything() {
+        assert!(find_closeable(GamePreset::System).is_empty());
+        let rep = close_apps(GamePreset::System);
+        assert!(rep.closed.is_empty());
+        assert!(rep.failed.is_empty());
+        assert_eq!(rep.freed, 0);
     }
 }

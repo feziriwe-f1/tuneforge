@@ -41,6 +41,149 @@ fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, Debug)]
+pub enum ThemeId {
+    Classic,
+    Aurora,
+}
+
+impl Default for ThemeId {
+    fn default() -> Self {
+        ThemeId::Aurora
+    }
+}
+
+static THEME: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(1);
+
+pub fn set_theme(id: ThemeId) {
+    THEME.store(
+        match id {
+            ThemeId::Classic => 0,
+            ThemeId::Aurora => 1,
+        },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn theme_id() -> ThemeId {
+    match THEME.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => ThemeId::Classic,
+        _ => ThemeId::Aurora,
+    }
+}
+
+pub fn is_aurora() -> bool {
+    theme_id() == ThemeId::Aurora
+}
+
+/// Runtime palette accessors: `Classic` keeps the original orange palette,
+/// `Aurora` is the v0.8 design (deep navy + violet/cyan accents).
+pub fn accent() -> Color32 {
+    if is_aurora() {
+        Color32::from_rgb(0x8B, 0x5C, 0xF6)
+    } else {
+        ACCENT
+    }
+}
+
+pub fn accent2() -> Color32 {
+    if is_aurora() {
+        Color32::from_rgb(0x22, 0xD3, 0xEE)
+    } else {
+        BLUE
+    }
+}
+
+pub fn accent_soft() -> Color32 {
+    if is_aurora() {
+        Color32::from_rgba_premultiplied(0x1E, 0x14, 0x3A, 40)
+    } else {
+        ACCENT_SOFT
+    }
+}
+
+pub fn on_accent() -> Color32 {
+    if is_aurora() {
+        Color32::from_rgb(0x0B, 0x07, 0x18)
+    } else {
+        ON_ACCENT
+    }
+}
+
+pub fn bg() -> Color32 {
+    if is_aurora() {
+        Color32::from_rgb(0x06, 0x08, 0x12)
+    } else {
+        BG
+    }
+}
+
+pub fn sidebar() -> Color32 {
+    if is_aurora() {
+        Color32::from_rgb(0x0A, 0x0D, 0x1A)
+    } else {
+        SIDEBAR
+    }
+}
+
+pub fn card_fill() -> Color32 {
+    if is_aurora() {
+        Color32::from_rgb(0x0F, 0x14, 0x24)
+    } else {
+        CARD
+    }
+}
+
+pub fn card_fill_hi() -> Color32 {
+    if is_aurora() {
+        Color32::from_rgb(0x15, 0x1C, 0x30)
+    } else {
+        CARD_HI
+    }
+}
+
+pub fn stroke() -> Color32 {
+    if is_aurora() {
+        Color32::from_rgb(0x20, 0x28, 0x40)
+    } else {
+        STROKE
+    }
+}
+
+pub fn stroke_hi() -> Color32 {
+    if is_aurora() {
+        Color32::from_rgb(0x33, 0x3F, 0x60)
+    } else {
+        STROKE_HI
+    }
+}
+
+pub fn radius() -> f32 {
+    if is_aurora() {
+        18.0
+    } else {
+        16.0
+    }
+}
+
+/// Aurora-only background gradient, painted behind the content.
+pub fn paint_background(ui: &Ui) {
+    if !is_aurora() {
+        return;
+    }
+    let rect = ui.max_rect();
+    let mut mesh = egui::Mesh::default();
+    let top_left = Color32::from_rgb(0x0B, 0x0A, 0x1B);
+    let top_right = Color32::from_rgb(0x1C, 0x12, 0x38);
+    mesh.colored_vertex(rect.left_top(), top_left);
+    mesh.colored_vertex(rect.right_top(), top_right);
+    mesh.colored_vertex(rect.right_bottom(), bg());
+    mesh.colored_vertex(rect.left_bottom(), bg());
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    ui.painter().add(mesh);
+}
+
 pub fn install(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     if let Ok(bytes) = std::fs::read("C:/Windows/Fonts/segoeui.ttf") {
@@ -62,29 +205,34 @@ pub fn install(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 
+    apply_style(ctx);
+}
+
+/// Rebuild egui visuals from the active palette (also used on theme switch).
+pub fn apply_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     let mut v = egui::Visuals::dark();
-    v.panel_fill = BG;
-    v.window_fill = CARD;
-    v.extreme_bg_color = Color32::from_rgb(0x09, 0x0C, 0x11);
-    v.faint_bg_color = Color32::from_rgb(0x15, 0x1A, 0x24);
-    v.window_stroke = Stroke::new(1.0_f32, STROKE);
-    v.selection.bg_fill = ACCENT_SOFT;
-    v.selection.stroke = Stroke::new(1.0_f32, ACCENT);
-    v.hyperlink_color = BLUE;
+    v.panel_fill = bg();
+    v.window_fill = card_fill();
+    v.extreme_bg_color = Color32::from_rgb(0x07, 0x09, 0x12);
+    v.faint_bg_color = Color32::from_rgb(0x11, 0x16, 0x26);
+    v.window_stroke = Stroke::new(1.0_f32, stroke());
+    v.selection.bg_fill = accent_soft();
+    v.selection.stroke = Stroke::new(1.0_f32, accent());
+    v.hyperlink_color = accent2();
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
     v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    v.widgets.inactive.bg_fill = CARD;
-    v.widgets.inactive.weak_bg_fill = CARD;
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, STROKE);
-    v.widgets.hovered.bg_fill = CARD_HI;
-    v.widgets.hovered.weak_bg_fill = CARD_HI;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, STROKE_HI);
-    v.widgets.active.bg_fill = CARD_HI;
-    v.widgets.active.weak_bg_fill = CARD_HI;
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, STROKE_HI);
+    v.widgets.inactive.bg_fill = card_fill();
+    v.widgets.inactive.weak_bg_fill = card_fill();
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, stroke());
+    v.widgets.hovered.bg_fill = card_fill_hi();
+    v.widgets.hovered.weak_bg_fill = card_fill_hi();
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, stroke_hi());
+    v.widgets.active.bg_fill = card_fill_hi();
+    v.widgets.active.weak_bg_fill = card_fill_hi();
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, stroke_hi());
     v.widgets.inactive.rounding = Rounding::same(10.0);
     v.widgets.hovered.rounding = Rounding::same(10.0);
     v.widgets.active.rounding = Rounding::same(10.0);
@@ -100,17 +248,17 @@ pub fn bold(size: f32) -> FontId {
 
 pub fn card() -> Frame {
     Frame::none()
-        .fill(CARD)
-        .stroke(Stroke::new(1.0_f32, STROKE))
-        .rounding(Rounding::same(16.0))
+        .fill(card_fill())
+        .stroke(Stroke::new(1.0_f32, stroke()))
+        .rounding(Rounding::same(radius()))
         .inner_margin(Margin::symmetric(18.0, 14.0))
 }
 
 #[allow(dead_code)]
 pub fn card_hi() -> Frame {
     Frame::none()
-        .fill(CARD_HI)
-        .stroke(Stroke::new(1.0_f32, STROKE_HI))
+        .fill(card_fill_hi())
+        .stroke(Stroke::new(1.0_f32, stroke_hi()))
         .rounding(Rounding::same(14.0))
         .inner_margin(Margin::symmetric(16.0, 14.0))
 }
@@ -127,7 +275,7 @@ pub fn heading(ui: &mut Ui, title: &str, subtitle: &str) {
 pub fn heading_icon(ui: &mut Ui, icon: Icon, title: &str, subtitle: &str) {
     ui.horizontal(|ui| {
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-        icons::paint(ui.painter(), rect, icon, ACCENT);
+        icons::paint(ui.painter(), rect, icon, accent());
         ui.vertical(|ui| {
             ui.label(egui::RichText::new(title).font(bold(17.0)).color(TEXT));
             if !subtitle.is_empty() {
@@ -159,14 +307,14 @@ pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, hint: &str) {
 /// Card frame that highlights its border when `selected`.
 pub fn card_selectable(selected: bool) -> Frame {
     let stroke = if selected {
-        Stroke::new(1.0_f32, ACCENT.gamma_multiply(0.55))
+        Stroke::new(1.0_f32, accent().gamma_multiply(0.55))
     } else {
-        Stroke::new(1.0_f32, STROKE)
+        Stroke::new(1.0_f32, stroke())
     };
     Frame::none()
-        .fill(CARD)
+        .fill(card_fill())
         .stroke(stroke)
-        .rounding(Rounding::same(16.0))
+        .rounding(Rounding::same(radius()))
         .inner_margin(Margin::symmetric(18.0, 16.0))
 }
 
@@ -228,7 +376,7 @@ fn button_impl(
     let text_color = match kind {
         BtnKind::Primary => {
             if enabled {
-                ON_ACCENT
+                on_accent()
             } else {
                 FAINT
             }
@@ -267,20 +415,24 @@ fn button_impl(
     match kind {
         BtnKind::Primary => {
             let fill = if enabled {
-                lerp(ACCENT, Color32::WHITE, 0.10 * hover)
+                lerp(accent(), Color32::WHITE, 0.10 * hover)
             } else {
-                STROKE
+                stroke()
             };
             p.rect_filled(rect, Rounding::same(10.0), fill);
         }
         BtnKind::Ghost => {
             if hover > 0.0 && enabled {
-                p.rect_filled(rect, Rounding::same(10.0), lerp(CARD, CARD_HI, hover));
+                p.rect_filled(
+                    rect,
+                    Rounding::same(10.0),
+                    lerp(card_fill(), card_fill_hi(), hover),
+                );
             }
             p.rect_stroke(
                 rect,
                 Rounding::same(10.0),
-                Stroke::new(1.0_f32, lerp(STROKE, STROKE_HI, hover)),
+                Stroke::new(1.0_f32, lerp(stroke(), stroke_hi(), hover)),
             );
         }
         BtnKind::Link => {
@@ -425,13 +577,13 @@ pub fn sparkline(ui: &mut Ui, size: Vec2, data: &[f32], color: Color32) {
 
 /// Sidebar item: vector icon + label, pill background when selected / hovered.
 pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Response {
-    let height = 40.0;
+    let height = 34.0;
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
     let hover = ui.ctx().animate_bool(resp.id, resp.hovered());
     let p = ui.painter();
     let bg = if selected {
-        ACCENT_SOFT
+        accent_soft()
     } else {
         Color32::from_rgba_unmultiplied(255, 255, 255, (10.0 * hover) as u8)
     };
@@ -443,28 +595,28 @@ pub fn nav_item(ui: &mut Ui, icon: Icon, label: &str, selected: bool) -> Respons
                 Vec2::new(3.0, 20.0),
             ),
             Rounding::same(2.0),
-            ACCENT,
+            accent(),
         );
     }
     let fg = if selected {
-        ACCENT
+        accent()
     } else if resp.hovered() {
         TEXT
     } else {
         MUTED
     };
-    let icon_center = rect.left_center() + Vec2::new(23.0, 0.0);
+    let icon_center = rect.left_center() + Vec2::new(21.0, 0.0);
     icons::paint(
         p,
-        egui::Rect::from_center_size(icon_center, Vec2::splat(17.0)),
+        egui::Rect::from_center_size(icon_center, Vec2::splat(16.0)),
         icon,
         fg,
     );
     p.text(
-        rect.left_center() + Vec2::new(42.0, 0.0),
+        rect.left_center() + Vec2::new(40.0, 0.0),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(13.5),
+        FontId::proportional(13.0),
         fg,
     );
     resp

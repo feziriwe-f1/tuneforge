@@ -12,6 +12,8 @@ pub struct ProcInfo {
 pub struct Monitor {
     sys: System,
     disks: Disks,
+    top: Vec<ProcInfo>,
+    pub process_count: usize,
     pub cpu: f32,
     pub mem_used: u64,
     pub mem_total: u64,
@@ -26,6 +28,8 @@ impl Monitor {
         let mut m = Self {
             sys: System::new(),
             disks: Disks::new_with_refreshed_list(),
+            top: Vec::new(),
+            process_count: 0,
             cpu: 0.0,
             mem_used: 0,
             mem_total: 0,
@@ -72,6 +76,32 @@ impl Monitor {
             0.0
         };
         push_hist(&mut self.mem_hist, mem_pct);
+
+        // Pre-sorted top list: the dashboard redraws at 60 fps and must not
+        // re-sort or clone hundreds of processes every frame.
+        let mut top: Vec<ProcInfo> = self
+            .sys
+            .processes()
+            .values()
+            .map(|p| ProcInfo {
+                pid: p.pid().as_u32(),
+                name: p.name().to_string_lossy().to_string(),
+                cpu: p.cpu_usage(),
+                mem: p.memory(),
+            })
+            .collect();
+        self.process_count = top.len();
+        top.sort_by(|a, b| {
+            b.cpu
+                .partial_cmp(&a.cpu)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        top.truncate(30);
+        self.top = top;
+    }
+
+    pub fn top_processes(&self) -> &[ProcInfo] {
+        &self.top
     }
 
     pub fn mem_pct(&self) -> f32 {
