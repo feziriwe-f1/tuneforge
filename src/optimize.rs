@@ -141,8 +141,12 @@ pub fn find_closeable(preset: GamePreset) -> Vec<Closeable> {
 
 /// Kill target processes; never touches TuneForge itself.
 pub fn close_apps(preset: GamePreset) -> CloseReport {
+    close_matching(preset.targets())
+}
+
+fn close_matching(targets: &[&str]) -> CloseReport {
     let mut report = CloseReport::default();
-    if preset.targets().is_empty() {
+    if targets.is_empty() {
         return report;
     }
     let mut sys = sysinfo::System::new_all();
@@ -154,7 +158,7 @@ pub fn close_apps(preset: GamePreset) -> CloseReport {
             continue;
         }
         let name = p.name().to_string_lossy().to_lowercase();
-        if preset.targets().contains(&name.as_str()) {
+        if targets.contains(&name.as_str()) {
             let mem = p.memory();
             if p.kill() {
                 closed.insert(name);
@@ -476,5 +480,44 @@ mod tests {
         assert!(rep.closed.is_empty());
         assert!(rep.failed.is_empty());
         assert_eq!(rep.freed, 0);
+    }
+
+    #[test]
+    fn closes_matching_fake_process() {
+        // Safe end-to-end check of the killer: use "arc.exe", which is not
+        // part of this machine's normal workload, and skip if it is running.
+        let mut sys = sysinfo::System::new_all();
+        sys.refresh_all();
+        if sys
+            .processes()
+            .values()
+            .any(|p| p.name().to_string_lossy().eq_ignore_ascii_case("arc.exe"))
+        {
+            return;
+        }
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let dir = std::env::temp_dir().join("tuneforge-kill-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let fake = dir.join("arc.exe");
+        std::fs::copy(
+            std::path::Path::new(&root).join("System32").join("cmd.exe"),
+            &fake,
+        )
+        .expect("copy cmd.exe");
+        let mut child = Command::new(&fake)
+            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+            .spawn()
+            .expect("spawn fake arc.exe");
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let rep = close_matching(&["arc.exe"]);
+        assert!(
+            rep.closed.iter().any(|n| n == "arc.exe"),
+            "expected arc.exe in closed list, got {:?}",
+            rep.closed
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
