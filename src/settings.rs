@@ -19,12 +19,21 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: ThemeId::Aurora,
+            theme: ThemeId::default(),
         }
     }
 }
 
+static CONFIG_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub fn select_config_dir(dir: PathBuf) {
+    let _ = CONFIG_DIR.set(dir);
+}
+
 fn path() -> PathBuf {
+    if let Some(dir) = CONFIG_DIR.get() {
+        return dir.join("settings.json");
+    }
     dirs::data_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("TuneForge")
@@ -38,13 +47,62 @@ pub fn load() -> Settings {
         .unwrap_or_default()
 }
 
-pub fn save(settings: &Settings) {
-    let path = path();
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+pub fn save(settings: &Settings) -> std::io::Result<()> {
+    save_at(&path(), settings)
+}
+
+fn save_at(path: &std::path::Path, settings: &Settings) -> std::io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| std::io::Error::other("Нет папки для настроек"))?;
+    std::fs::create_dir_all(dir)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(&mut file, settings)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod design_tests {
+    use super::*;
+    #[test]
+    fn settings_survive_replace_and_surface_io_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("settings.json");
+        for theme in [
+            ThemeId::Classic,
+            ThemeId::Aurora,
+            ThemeId::Atelier,
+            ThemeId::Alloy,
+            ThemeId::Pulse,
+            ThemeId::Ember,
+            ThemeId::default(),
+        ] {
+            save_at(&p, &Settings { theme }).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Settings>(&std::fs::read(&p).unwrap())
+                    .unwrap()
+                    .theme,
+                theme
+            );
+        }
+        assert!(save_at(&p.join("not-a-directory"), &Settings::default()).is_err());
     }
-    if let Ok(text) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path, text);
+    #[test]
+    fn fresh_design_is_alloy_and_saved_designs_still_load() {
+        assert_eq!(
+            serde_json::to_value(Settings::default()).unwrap()["theme"],
+            "Alloy"
+        );
+        for name in ["Classic", "Aurora", "Atelier", "Alloy", "Pulse", "Ember"] {
+            let s: Settings = serde_json::from_value(serde_json::json!({"theme": name})).unwrap();
+            assert_eq!(serde_json::to_value(s).unwrap()["theme"], name);
+        }
+        // A settings file written before the SVG designs existed.
+        let legacy: Settings =
+            serde_json::from_value(serde_json::json!({"theme": "Atelier"})).unwrap();
+        assert_eq!(legacy.theme, ThemeId::Atelier);
     }
 }
 

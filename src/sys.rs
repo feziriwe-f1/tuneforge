@@ -224,3 +224,79 @@ pub fn trim_ram() -> (u32, u64) {
         (0, 0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor_with(mem_used: u64, mem_total: u64, disk_free: u64, disk_total: u64) -> Monitor {
+        Monitor {
+            sys: System::new(),
+            disks: Disks::new_with_refreshed_list(),
+            top: Vec::new(),
+            process_count: 0,
+            cpu: 0.0,
+            mem_used,
+            mem_total,
+            disk_total,
+            disk_free,
+            cpu_hist: VecDeque::new(),
+            mem_hist: VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn histogram_keeps_the_newest_sixty_samples() {
+        let mut h = VecDeque::new();
+        for i in 0..75 {
+            push_hist(&mut h, i as f32);
+        }
+        assert_eq!(h.len(), 60);
+        assert_eq!(*h.front().unwrap(), 15.0);
+        assert_eq!(*h.back().unwrap(), 74.0);
+    }
+
+    #[test]
+    fn percentage_math_is_guarded_against_zero_totals() {
+        let m = monitor_with(0, 0, 0, 0);
+        assert_eq!(m.mem_pct(), 0.0);
+        assert_eq!(m.disk_pct(), 0.0);
+
+        let m = monitor_with(1, 4, 1, 4);
+        assert_eq!(m.mem_pct(), 25.0);
+        assert_eq!(m.disk_pct(), 75.0);
+    }
+
+    #[test]
+    fn live_monitor_has_sane_values() {
+        let m = Monitor::new();
+        assert!(
+            (0.0..=100.0).contains(&m.cpu),
+            "cpu out of range: {}",
+            m.cpu
+        );
+        assert!(m.mem_total > 0, "total memory must be detected");
+        assert!(m.mem_used <= m.mem_total, "used memory exceeds total");
+        assert!(m.mem_pct() >= 0.0 && m.mem_pct() <= 100.0);
+        if m.disk_total > 0 {
+            assert!(m.disk_free <= m.disk_total);
+            assert!((0.0..=100.0).contains(&m.disk_pct()));
+        }
+        assert!(m.cpu_hist.len() <= 60);
+        assert!(m.mem_hist.len() <= 60);
+        assert!(m.top_processes().len() <= 30);
+        assert!(m.process_count >= m.top_processes().len());
+        assert!(m.uptime() > 0);
+        assert!(!m.os_name().trim().is_empty());
+        assert!(!m.cpu_brand().trim().is_empty());
+        assert!(!m.processes().is_empty());
+    }
+
+    #[test]
+    fn killing_an_absent_process_reports_it_plainly() {
+        let mut m = Monitor::new();
+        // u32::MAX is not a live pid.
+        let err = m.kill(u32::MAX).unwrap_err();
+        assert!(err.contains("уже завершён"), "{err}");
+    }
+}

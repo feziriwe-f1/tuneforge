@@ -157,7 +157,15 @@ pub fn list() -> Vec<StartupEntry> {
     collect_run(&hklm, RUN_HKLM, LOC_HKLM, false, &mut entries);
     collect_run(&hklm, RUN_HKLM_WOW, LOC_HKLM_WOW, false, &mut entries);
 
-    // A live HKCU value wins over a stale backup with the same name.
+    finalize_entries(entries)
+}
+
+/// Drop stale backups, then order by location and (case-insensitive) name.
+///
+/// A live HKCU value wins over a stale backup with the same name. Splitting
+/// this out keeps the precedence/sort rules unit-testable without registry
+/// writes.
+fn finalize_entries(mut entries: Vec<StartupEntry>) -> Vec<StartupEntry> {
     let live: Vec<String> = entries
         .iter()
         .filter(|e| e.enabled && e.location == LOC_HKCU)
@@ -341,4 +349,163 @@ pub fn enable(entry: &StartupEntry) -> Result<(), String> {
     let _ = backup.delete_value(&marker);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, location: &str, enabled: bool) -> StartupEntry {
+        StartupEntry {
+            name: name.into(),
+            command: format!("C:\\Program Files\\{name}\\{name}.exe"),
+            location: location.into(),
+            enabled,
+            can_toggle: !location.starts_with("HKLM"),
+        }
+    }
+
+    #[test]
+    fn utf16_roundtrip_preserves_unicode_and_terminates_with_nul() {
+        for text in ["", "C:\\Apps\\Foo.exe", "Программа — тест", "emoji 🚀 app"] {
+            let bytes = encode_utf16(text);
+            assert_eq!(bytes.len(), (text.encode_utf16().count() + 1) * 2);
+            assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
+            assert_eq!(decode_utf16(&bytes), text);
+        }
+    }
+
+    #[test]
+    fn decode_utf16_strips_trailing_nuls_and_ignores_a_dangling_byte() {
+        let mut bytes = encode_utf16("hello");
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(decode_utf16(&bytes), "hello");
+        // A truncated (odd-length) buffer must not panic.
+        let odd = &encode_utf16("ab")[..3];
+        assert_eq!(decode_utf16(odd), "a");
+        assert_eq!(decode_utf16(&[]), "");
+    }
+
+    #[test]
+    fn only_reg_sz_and_expand_sz_are_startup_commands() {
+        for vt in [REG_SZ, REG_EXPAND_SZ] {
+            assert!(is_string_type(&vt));
+        }
+        for vt in [
+            RegType::REG_DWORD,
+            RegType::REG_BINARY,
+            RegType::REG_MULTI_SZ,
+        ] {
+            assert!(!is_string_type(&vt));
+        }
+    }
+
+    #[test]
+    fn locations_have_a_stable_order() {
+        assert!(location_rank(LOC_HKCU) < location_rank(LOC_DISABLED));
+        assert!(location_rank(LOC_DISABLED) < location_rank(LOC_HKLM));
+        assert!(location_rank(LOC_HKLM) < location_rank(LOC_HKLM_WOW));
+        assert!(location_rank(LOC_HKLM_WOW) <= location_rank("unknown"));
+    }
+
+    #[test]
+    fn stale_disabled_backup_is_hidden_by_a_live_hkcu_entry() {
+        let final_entries = finalize_entries(vec![
+            entry("Foo", LOC_HKCU, true),
+            entry("foo", LOC_DISABLED, false), // stale backup, different case
+            entry("Bar", LOC_DISABLED, false),
+            entry("Baz", LOC_HKLM, true),
+        ]);
+        let names: Vec<(&str, &str)> = final_entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.location.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![("Foo", LOC_HKCU), ("Bar", LOC_DISABLED), ("Baz", LOC_HKLM),]
+        );
+    }
+
+    #[test]
+    fn finalize_sorts_case_insensitively_inside_a_location() {
+        let final_entries = finalize_entries(vec![
+            entry("zeta", LOC_HKCU, true),
+            entry("Alpha", LOC_HKCU, true),
+            entry("beta", LOC_HKCU, true),
+        ]);
+        let names: Vec<&str> = final_entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, vec!["Alpha", "beta", "zeta"]);
+    }
+
+    #[test]
+    fn same_name_in_hklm_survives_an_hkcu_match() {
+        // Only an HKCU backup is considered stale; HKLM is a separate location.
+        let final_entries = finalize_entries(vec![
+            entry("Foo", LOC_HKCU, true),
+            entry("Foo", LOC_HKLM, true),
+            entry("Foo", LOC_HKLM_WOW, true),
+        ]);
+        assert_eq!(final_entries.len(), 3);
+    }
+
+    #[test]
+    fn readonly_contract_rejections_never_reach_the_registry() {
+        // These return before any RegKey call, so no registry state changes.
+        let hklm = entry("Foo", LOC_HKLM, true);
+        assert!(disable(&hklm).is_err());
+        assert!(enable(&hklm).is_err());
+
+        let mut locked = entry("Bar", LOC_HKCU, true);
+        locked.can_toggle = false;
+        assert!(disable(&locked).is_err());
+
+        let mut locked_backup = entry("Bar", LOC_DISABLED, false);
+        locked_backup.can_toggle = false;
+        assert!(enable(&locked_backup).is_err());
+    }
+
+    #[test]
+    fn idempotent_toggles_are_noops() {
+        assert!(disable(&entry("Foo", LOC_DISABLED, false)).is_ok());
+        assert!(enable(&entry("Foo", LOC_HKCU, true)).is_ok());
+        assert!(disable(&entry("Foo", "HKCU · Something else", true)).is_err());
+        assert!(enable(&entry("Foo", "HKCU · Something else", true)).is_err());
+    }
+
+    #[test]
+    fn registry_errors_are_translated() {
+        let denied = reg_error("открыть", &io::Error::from(io::ErrorKind::PermissionDenied));
+        assert!(denied.contains("администратора"), "{denied}");
+        let missing = reg_error("открыть", &io::Error::from(io::ErrorKind::NotFound));
+        assert!(missing.contains("не найдено"), "{missing}");
+        let other = reg_error("записать", &io::Error::from_raw_os_error(1234));
+        assert!(other.contains("Не удалось записать"), "{other}");
+    }
+
+    #[test]
+    fn list_never_panics_and_respects_the_readonly_contract() {
+        // Read-only probe of the real Run keys: no writes.
+        let entries = list();
+        for e in &entries {
+            assert!(!e.name.is_empty());
+            assert!(!e.command.is_empty());
+            if e.enabled {
+                assert_ne!(e.location, LOC_DISABLED);
+            }
+            if e.location.starts_with("HKLM") {
+                assert!(!e.can_toggle, "HKLM entries must be read-only");
+            }
+        }
+        // Sorted by location rank, then case-insensitive name.
+        for pair in entries.windows(2) {
+            let a = location_rank(&pair[0].location);
+            let b = location_rank(&pair[1].location);
+            assert!(
+                a < b || (a == b && pair[0].name.to_lowercase() <= pair[1].name.to_lowercase()),
+                "entries out of order: {:?} then {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
 }

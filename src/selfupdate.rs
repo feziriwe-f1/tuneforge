@@ -257,21 +257,49 @@ pub fn download_installer(
         .installer_url
         .as_deref()
         .ok_or_else(|| "В релизе нет exe-файла".to_string())?;
-    let tag = release.tag.trim_start_matches(['v', 'V']);
-    let dest = std::env::temp_dir().join(format!("TuneForge-Setup-{tag}.exe"));
-    let mut file = File::create(&dest).map_err(|e| format!("Не удалось создать файл: {e}"))?;
-    let (status, total) = http_get(url, |chunk| {
+    let dest = installer_dest(&release.tag);
+    download_to(url, &dest, &progress, &total_out)?;
+    Ok(dest)
+}
+
+/// Where an installer for `tag` is cached (`v` prefix stripped).
+fn installer_dest(tag: &str) -> PathBuf {
+    let tag = tag.trim_start_matches(['v', 'V']);
+    std::env::temp_dir().join(format!("TuneForge-Setup-{tag}.exe"))
+}
+
+/// Stream `url` into `dest`. The file is deleted again on every error path so a
+/// failed or interrupted download never leaves a truncated installer behind
+/// (the next launch would otherwise see a "complete" file and run it).
+fn download_to(
+    url: &str,
+    dest: &Path,
+    progress: &AtomicU64,
+    total_out: &AtomicU64,
+) -> Result<(), String> {
+    let mut file = File::create(dest).map_err(|e| format!("Не удалось создать файл: {e}"))?;
+    let outcome = http_get(url, |chunk| {
         file.write_all(chunk)
             .map_err(|e| format!("Ошибка записи установщика: {e}"))?;
         progress.fetch_add(chunk.len() as u64, Ordering::Relaxed);
         Ok(())
-    })?;
-    total_out.store(total, Ordering::Relaxed);
-    if status != 200 {
-        let _ = std::fs::remove_file(&dest);
-        return Err(format!("При скачивании GitHub вернул HTTP {status}"));
+    });
+    drop(file); // close before deleting on Windows
+
+    match outcome {
+        Ok((200, total)) => {
+            total_out.store(total, Ordering::Relaxed);
+            Ok(())
+        }
+        Ok((status, _)) => {
+            let _ = std::fs::remove_file(dest);
+            Err(format!("При скачивании GitHub вернул HTTP {status}"))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(dest);
+            Err(e)
+        }
     }
-    Ok(dest)
 }
 
 /// Start the downloaded installer (Inno Setup wizard).
@@ -325,5 +353,132 @@ mod tests {
         assert_eq!(h, "api.github.com");
         assert_eq!(p, "/repos/x/y");
         assert!(split_url("http://insecure").is_err());
+    }
+
+    #[test]
+    fn version_ordering_edges() {
+        assert!(is_newer("v0.10.0", "0.9.9"));
+        assert!(!is_newer("1.0.0", "1.0.0.0"));
+        assert!(is_newer("1.0.0.1", "1.0.0"));
+        assert!(!is_newer("1.0.0-beta", "1.0.0"));
+        assert!(!is_newer("0.9", "0.9.0"));
+        assert!(is_newer("2", "1.99.99"));
+        // Empty/garbage tags must not panic or count as updates.
+        assert!(!is_newer("", "1.0"));
+    }
+
+    #[test]
+    fn release_parser_requires_a_tag() {
+        assert!(parse_release("{}").is_err());
+        assert!(parse_release("not json").is_err());
+        assert!(parse_release(r#"{"tag_name": 5}"#).is_err());
+    }
+
+    #[test]
+    fn release_parser_defaults_name_and_handles_missing_assets() {
+        let r = parse_release(r#"{"tag_name":"v1.2.3","html_url":"u"}"#).unwrap();
+        assert_eq!(r.name, "v1.2.3");
+        assert_eq!(r.installer_name, None);
+        assert_eq!(r.installer_url, None);
+        assert_eq!(r.page_url, "u");
+    }
+
+    #[test]
+    fn release_parser_falls_back_to_any_exe_asset() {
+        let json = r#"{
+            "tag_name": "v1.0.0",
+            "assets": [
+                {"name": "notes.txt", "browser_download_url": "https://e/notes.txt"},
+                {"name": "tuneforge.exe", "browser_download_url": "https://e/app.exe"}
+            ]
+        }"#;
+        let r = parse_release(json).unwrap();
+        assert_eq!(r.installer_name.as_deref(), Some("tuneforge.exe"));
+        assert_eq!(r.installer_url.as_deref(), Some("https://e/app.exe"));
+    }
+
+    #[test]
+    fn release_parser_prefers_the_setup_exe_in_any_case() {
+        let json = r#"{
+            "tag_name": "v1.0.0",
+            "assets": [
+                {"name": "APP.EXE", "browser_download_url": "https://e/app.exe"},
+                {"name": "TuneForge-SETUP-1.0.0.EXE", "browser_download_url": "https://e/setup.exe"}
+            ]
+        }"#;
+        let r = parse_release(json).unwrap();
+        assert_eq!(
+            r.installer_name.as_deref(),
+            Some("TuneForge-SETUP-1.0.0.EXE")
+        );
+    }
+
+    #[test]
+    fn installer_dest_strips_the_v_prefix() {
+        let a = installer_dest("v1.2.3");
+        let b = installer_dest("1.2.3");
+        assert_eq!(a, b);
+        assert!(a.to_string_lossy().ends_with("TuneForge-Setup-1.2.3.exe"));
+        assert!(installer_dest("V9.9")
+            .to_string_lossy()
+            .contains("Setup-9.9.exe"));
+    }
+
+    #[test]
+    fn split_url_edges() {
+        let (h, p) = split_url("https://host").unwrap();
+        assert_eq!((h.as_str(), p.as_str()), ("host", "/"));
+        let (h, p) = split_url("https://host/a/b?x=1").unwrap();
+        assert_eq!(h, "host");
+        assert_eq!(p, "/a/b?x=1");
+        assert!(split_url("https:///nohost").is_err());
+        assert!(split_url("ftp://host/x").is_err());
+    }
+
+    #[test]
+    fn failed_download_removes_the_partial_file() {
+        // If anything is already listening on local HTTPS, skip: the point is
+        // the error path, and 127.0.0.1 refuses instantly in the normal case.
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 443));
+        if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300))
+            .is_ok()
+        {
+            return;
+        }
+        let dest = std::env::temp_dir().join(format!(
+            "tuneforge_download_probe_{}.exe",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&dest);
+        let progress = AtomicU64::new(0);
+        let total = AtomicU64::new(0);
+        let result = download_to("https://127.0.0.1/probe.exe", &dest, &progress, &total);
+        assert!(
+            result.is_err(),
+            "download should fail without a local server"
+        );
+        assert!(
+            !dest.exists(),
+            "failed download must delete the partial installer at {}",
+            dest.display()
+        );
+        let _ = std::fs::remove_file(&dest);
+    }
+
+    #[test]
+    fn download_without_an_asset_fails_before_touching_disk() {
+        let release = ReleaseInfo {
+            tag: "v9.9.9-test-probe".into(),
+            name: String::new(),
+            notes: String::new(),
+            page_url: String::new(),
+            installer_name: None,
+            installer_url: None,
+        };
+        let progress = Arc::new(AtomicU64::new(0));
+        let total = Arc::new(AtomicU64::new(0));
+        let err = download_installer(&release, progress, total).unwrap_err();
+        assert!(err.contains("exe"), "{err}");
+        assert!(!installer_dest("v9.9.9-test-probe").exists());
     }
 }

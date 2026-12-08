@@ -317,4 +317,81 @@ GitHub CLI         GitHub.cli          2.106.0  2.106.1    winget\n\
         assert_eq!(cols[0], "Happ - Proxy Utility 4.8.3(640)");
         assert_eq!(cols[2], "< 4.8.11");
     }
+
+    #[test]
+    fn parses_table_without_source_column() {
+        let text = "Name        Id          Version  Available\n\
+-----------------------------------------------\n\
+Tool A      Vendor.A    1.0      1.1\n";
+        let items = parse(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].source, "");
+        assert_eq!(items[0].available, "1.1");
+    }
+
+    #[test]
+    fn stops_at_the_blank_line_before_the_summary() {
+        let text = "Name      Id        Version  Available  Source\n\
+---------------------------------------------------------\n\
+Tool A    Vendor.A  1.0      1.1        winget\n\
+\n\
+2 upgrades available.\n";
+        assert_eq!(parse(text).len(), 1);
+    }
+
+    #[test]
+    fn skips_rows_with_an_empty_identifier() {
+        let text = "Name      Id        Version  Available  Source\n\
+---------------------------------------------------------\n\
+Tool A              1.0      1.1        winget\n\
+Tool B    Vendor.B  2.0      2.1        winget\n";
+        let items = parse(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "Tool B");
+    }
+
+    #[test]
+    fn handles_cyrillic_rows_without_panicking_on_char_boundaries() {
+        let text = "Имя                     ИД                Версия  Доступно  Источник\n\
+--------------------------------------------------------------------------------\n\
+Программа — тест         Vendor.Ru         1.0     1.1       winget\n";
+        let items = parse(text);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "Программа — тест");
+        assert_eq!(items[0].current, "1.0");
+    }
+
+    #[test]
+    fn header_offsets_match_sliced_columns() {
+        let header = "Name            Id              Version  Available  Source";
+        let starts = header_starts(header);
+        assert_eq!(starts.len(), 5);
+        let cols = slice_columns(
+            "Very Long Tool  Vendor.VeryLong 1.0      1.1        winget",
+            &starts,
+        );
+        assert_eq!(cols[0], "Very Long Tool");
+        assert_eq!(cols[1], "Vendor.VeryLong");
+        assert_eq!(cols[4], "winget");
+    }
+
+    #[test]
+    fn tail_returns_the_last_non_empty_line_and_caps_its_length() {
+        assert_eq!(tail("a\n\n  b  \n\n"), "b");
+        assert_eq!(tail(""), "");
+        let long = "x".repeat(400);
+        assert_eq!(tail(&long).chars().count(), 180);
+        // Truncation is by chars, not bytes.
+        let unicode = "я".repeat(400);
+        assert_eq!(tail(&unicode).chars().count(), 180);
+    }
+
+    #[test]
+    fn parses_into_exactly_the_visible_row_count() {
+        // Declared totals are a contract: parsing must not invent or drop rows.
+        let items = parse(RU);
+        assert_eq!(items.len(), 3);
+        // "Доступны обновления: 3." must not appear as a package row.
+        assert!(items.iter().all(|i| i.id.contains('.')));
+    }
 }

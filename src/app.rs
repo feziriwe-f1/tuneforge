@@ -1,4 +1,10 @@
 //! TuneForge app shell: pages, state machines, thread orchestration.
+mod atelier;
+mod design_shell;
+#[cfg(test)]
+mod render_tests;
+mod shell;
+mod svg_dashboard;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -22,8 +28,8 @@ use crate::theme as t;
 use crate::uninstaller::{self, InstalledApp};
 use crate::updater::{self, UpdMsg, UpdateItem};
 use egui::{
-    self, pos2, Align, Align2, Color32, FontId, Layout, RichText, Rounding, ScrollArea, Sense,
-    Stroke, Vec2,
+    self, pos2, Align, Align2, Color32, FontId, Layout, Rect, Response, RichText, Rounding,
+    ScrollArea, Sense, Stroke, Vec2,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -266,6 +272,7 @@ pub struct TuneForgeApp {
     settings: Settings,
     autostart: bool,
     last_report: Option<String>,
+    report_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
     pending_uninstall: Option<InstalledApp>,
     uninstall_rx: Option<mpsc::Receiver<Result<(), String>>>,
     uninstalling: Option<String>,
@@ -280,9 +287,12 @@ pub struct TuneForgeApp {
 
 impl TuneForgeApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let settings = settings::load();
+        Self::with_settings(&cc.egui_ctx, settings::load())
+    }
+
+    fn with_settings(ctx: &egui::Context, settings: Settings) -> Self {
         t::set_theme(settings.theme);
-        t::install(&cc.egui_ctx);
+        t::install(ctx);
         let autostart = settings::autostart_enabled();
         let cats = cleaner::categories();
         let selected = cats
@@ -395,6 +405,7 @@ impl TuneForgeApp {
             },
             settings,
             autostart,
+            report_rx: None,
             last_report: None,
             pending_uninstall: None,
             uninstall_rx: None,
@@ -416,6 +427,14 @@ impl TuneForgeApp {
     // ---------------- shared UI bits ----------------
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
+        if t::is_design() {
+            self.design_nav(ui);
+            return;
+        }
+        if t::is_atelier() {
+            self.atelier_nav(ui);
+            return;
+        }
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
             ui.painter()
@@ -433,12 +452,12 @@ impl TuneForgeApp {
                 ui.label(
                     RichText::new("TuneForge")
                         .font(t::bold(16.5))
-                        .color(t::TEXT),
+                        .color(t::text()),
                 );
                 ui.label(
                     RichText::new("PC Optimizer · Rust")
                         .size(10.0)
-                        .color(t::MUTED),
+                        .color(t::muted()),
                 );
             });
         });
@@ -451,7 +470,7 @@ impl TuneForgeApp {
                 ui.label(
                     RichText::new("ИНСТРУМЕНТЫ")
                         .size(9.5)
-                        .color(t::FAINT)
+                        .color(t::faint())
                         .extra_letter_spacing(1.2),
                 );
                 ui.add_space(6.0);
@@ -477,7 +496,7 @@ impl TuneForgeApp {
                 ui.label(
                     RichText::new("ПРИЛОЖЕНИЕ")
                         .size(9.5)
-                        .color(t::FAINT)
+                        .color(t::faint())
                         .extra_letter_spacing(1.2),
                 );
                 ui.add_space(6.0);
@@ -491,14 +510,14 @@ impl TuneForgeApp {
         ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
             ui.add_space(2.0);
             ui.label(
-                RichText::new("v0.9.0 · MIT License")
+                RichText::new(concat!("v", env!("CARGO_PKG_VERSION"), " · MIT License"))
                     .size(10.0)
-                    .color(t::FAINT),
+                    .color(t::faint()),
             );
             ui.label(
                 RichText::new("Made with Rust + egui")
                     .size(10.0)
-                    .color(t::FAINT),
+                    .color(t::faint()),
             );
             ui.add_space(10.0);
             t::divider(ui);
@@ -523,36 +542,45 @@ impl TuneForgeApp {
 
     fn central(&mut self, ui: &mut egui::Ui) {
         t::paint_background(ui);
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.label(
-                    RichText::new(self.page.label())
-                        .font(t::bold(23.0))
-                        .color(t::TEXT),
-                );
-                ui.label(
-                    RichText::new(self.page.subtitle())
-                        .size(12.0)
-                        .color(t::MUTED),
-                );
+        if t::is_design() {
+            self.design_header(ui);
+        } else if t::is_atelier() {
+            self.atelier_header(ui);
+        } else {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        RichText::new(self.page.label())
+                            .font(t::bold(23.0))
+                            .color(t::text()),
+                    );
+                    ui.label(
+                        RichText::new(self.page.subtitle())
+                            .size(12.0)
+                            .color(t::muted()),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let up = self.monitor.uptime();
+                    let d = up / 86_400;
+                    let h = (up % 86_400) / 3_600;
+                    let m = (up % 3_600) / 60;
+                    t::pill(ui, &format!("UP {d}д {h}ч {m}м"), t::success());
+                    t::pill(ui, &self.monitor.host_name(), t::info());
+                });
             });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let up = self.monitor.uptime();
-                let d = up / 86_400;
-                let h = (up % 86_400) / 3_600;
-                let m = (up % 3_600) / 60;
-                t::pill(ui, &format!("UP {d}д {h}ч {m}м"), t::GREEN);
-                t::pill(ui, &self.monitor.host_name(), t::BLUE);
-            });
-        });
+        }
         ui.add_space(16.0);
 
         ScrollArea::vertical()
+            .id_salt(("page", self.page.label()))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.add_space(2.0);
                 match self.page {
+                    Page::Dashboard if t::is_atelier() => self.atelier_dashboard(ui),
+                    Page::Dashboard if t::is_svg_design() => self.svg_dashboard(ui),
                     Page::Dashboard => self.dashboard(ui),
                     Page::Cleanup => self.cleanup_page(ui),
                     Page::Privacy => self.privacy_page(ui),
@@ -601,7 +629,7 @@ impl TuneForgeApp {
                 "Память",
                 mem,
                 &mem_hist,
-                t::BLUE,
+                t::info(),
                 &format!("{} / {}", t::fmt_bytes(mem_used), t::fmt_bytes(mem_total)),
             );
             dashboard_gauge(
@@ -610,11 +638,11 @@ impl TuneForgeApp {
                 disk,
                 &[],
                 if disk > 90.0 {
-                    t::RED
+                    t::danger()
                 } else if disk > 75.0 {
-                    t::YELLOW
+                    t::warning()
                 } else {
-                    t::GREEN
+                    t::success()
                 },
                 &format!("{} свободно", t::fmt_bytes(disk_free)),
             );
@@ -682,7 +710,7 @@ impl TuneForgeApp {
                         t::pill(
                             ui,
                             &format!("{} процессов", self.monitor.process_count),
-                            t::MUTED,
+                            t::muted(),
                         );
                     });
                 });
@@ -690,7 +718,7 @@ impl TuneForgeApp {
                 for p in procs.iter().take(3) {
                     ui.horizontal(|ui| {
                         let name = truncate(&p.name, 26);
-                        ui.label(RichText::new(name).size(12.5).color(t::TEXT));
+                        ui.label(RichText::new(name).size(12.5).color(t::text()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{:.1}%", p.cpu))
@@ -701,14 +729,15 @@ impl TuneForgeApp {
                             ui.label(
                                 RichText::new(t::fmt_bytes(p.mem))
                                     .size(11.5)
-                                    .color(t::MUTED),
+                                    .color(t::muted()),
                             );
                         });
                     });
                     let frac = (p.cpu / 100.0).clamp(0.0, 1.0);
                     let (r, _) = ui
                         .allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
-                    ui.painter().rect_filled(r, Rounding::same(2.0), t::STROKE);
+                    ui.painter()
+                        .rect_filled(r, Rounding::same(2.0), t::stroke());
                     let mut f = r;
                     f.set_width(r.width() * frac.max(0.02));
                     ui.painter()
@@ -717,7 +746,7 @@ impl TuneForgeApp {
                 }
                 ui.add_space(2.0);
                 if ui
-                    .link(RichText::new("Все процессы →").size(12.0).color(t::BLUE))
+                    .link(RichText::new("Все процессы →").size(12.0).color(t::info()))
                     .clicked()
                 {
                     self.page = Page::Processes;
@@ -817,7 +846,7 @@ impl TuneForgeApp {
                     ui.label(
                         RichText::new("Можно освободить")
                             .size(11.0)
-                            .color(t::MUTED)
+                            .color(t::muted())
                             .extra_letter_spacing(0.6),
                     );
                     ui.label(
@@ -868,14 +897,14 @@ impl TuneForgeApp {
                     "Файлы перемещаются в Корзину — их можно восстановить. Системные файлы не затрагиваются.",
                 )
                 .size(11.0)
-                .color(t::MUTED),
+                .color(t::muted()),
             );
             if let Some(rep) = &self.clean.last_report {
                 ui.add_space(8.0);
                 let ok = rep.errors == 0;
                 egui::Frame::none()
-                    .fill(t::GREEN.gamma_multiply(0.10))
-                    .stroke(Stroke::new(1.0_f32, t::GREEN.gamma_multiply(0.35)))
+                    .fill(t::success().gamma_multiply(0.10))
+                    .stroke(Stroke::new(1.0_f32, t::success().gamma_multiply(0.35)))
                     .rounding(Rounding::same(10.0))
                     .inner_margin(egui::Margin::symmetric(12.0, 9.0))
                     .show(ui, |ui| {
@@ -891,7 +920,7 @@ impl TuneForgeApp {
                                 }
                             ))
                             .size(12.0)
-                            .color(t::GREEN),
+                            .color(t::success()),
                         );
                     });
             }
@@ -926,15 +955,15 @@ impl TuneForgeApp {
                     }
                 }
                 let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
-                icons::paint(ui.painter(), icon_rect, cat_icon(cat.id), t::MUTED);
+                icons::paint(ui.painter(), icon_rect, cat_icon(cat.id), t::muted());
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(cat.title).size(13.5).color(t::TEXT));
+                        ui.label(RichText::new(cat.title).size(13.5).color(t::text()));
                         if cat.requires_admin {
-                            t::pill(ui, "ADMIN", t::YELLOW);
+                            t::pill(ui, "ADMIN", t::warning());
                         }
                     });
-                    ui.label(RichText::new(cat.desc).size(11.0).color(t::MUTED));
+                    ui.label(RichText::new(cat.desc).size(11.0).color(t::muted()));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -945,9 +974,9 @@ impl TuneForgeApp {
                         })
                         .font(t::bold(14.0))
                         .color(if res.bytes > 0 {
-                            t::TEXT
+                            t::text()
                         } else {
-                            t::FAINT
+                            t::faint()
                         }),
                     );
                 });
@@ -990,7 +1019,7 @@ impl TuneForgeApp {
         t::card().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Порог размера").size(11.0).color(t::MUTED));
+                    ui.label(RichText::new("Порог размера").size(11.0).color(t::muted()));
                     ui.add(
                         egui::Slider::new(&mut self.files.min_mb, 50..=2048)
                             .suffix(" МБ")
@@ -1030,7 +1059,7 @@ impl TuneForgeApp {
                     ui.label(
                         RichText::new(format!("Сканирую диск… {}", t::fmt_bytes(scanned)))
                             .size(11.5)
-                            .color(t::MUTED),
+                            .color(t::muted()),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.link("Отмена").clicked() {
@@ -1064,7 +1093,7 @@ impl TuneForgeApp {
                         &format!("Суммарно {}", t::fmt_bytes(total)),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if t::button_colored(ui, Icon::X, "Скрыть", t::BtnKind::Link, t::MUTED)
+                        if t::button_colored(ui, Icon::X, "Скрыть", t::BtnKind::Link, t::muted())
                             .clicked()
                         {
                             self.files.big = None;
@@ -1080,7 +1109,7 @@ impl TuneForgeApp {
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_default();
-                        ui.label(RichText::new(name).size(12.5).color(t::TEXT));
+                        ui.label(RichText::new(name).size(12.5).color(t::text()));
                         ui.label(
                             RichText::new(truncate(
                                 &f.path
@@ -1090,7 +1119,7 @@ impl TuneForgeApp {
                                 52,
                             ))
                             .size(10.5)
-                            .color(t::FAINT),
+                            .color(t::faint()),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if t::button_colored(
@@ -1098,7 +1127,7 @@ impl TuneForgeApp {
                                 Icon::Link,
                                 "Показать",
                                 t::BtnKind::Link,
-                                t::BLUE,
+                                t::info(),
                             )
                             .clicked()
                             {
@@ -1108,7 +1137,7 @@ impl TuneForgeApp {
                             ui.label(
                                 RichText::new(t::fmt_bytes(f.size))
                                     .size(12.0)
-                                    .color(t::TEXT),
+                                    .color(t::text()),
                             );
                         });
                     });
@@ -1134,7 +1163,7 @@ impl TuneForgeApp {
                         &format!("Можно освободить {}", t::fmt_bytes(waste)),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if t::button_colored(ui, Icon::X, "Скрыть", t::BtnKind::Link, t::MUTED)
+                        if t::button_colored(ui, Icon::X, "Скрыть", t::BtnKind::Link, t::muted())
                             .clicked()
                         {
                             self.files.dups = None;
@@ -1157,7 +1186,7 @@ impl TuneForgeApp {
                                         40,
                                     ))
                                     .size(12.5)
-                                    .color(t::TEXT),
+                                    .color(t::text()),
                                 )
                                 .fill(Color32::TRANSPARENT)
                                 .stroke(Stroke::NONE),
@@ -1174,7 +1203,7 @@ impl TuneForgeApp {
                             } else {
                                 "В корзину"
                             };
-                            let tint = if confirm { t::RED } else { t::MUTED };
+                            let tint = if confirm { t::danger() } else { t::muted() };
                             if t::button_colored(ui, Icon::Trash, label, t::BtnKind::Link, tint)
                                 .clicked()
                             {
@@ -1192,7 +1221,7 @@ impl TuneForgeApp {
                                     t::fmt_bytes(g.size)
                                 ))
                                 .size(11.5)
-                                .color(t::MUTED),
+                                .color(t::muted()),
                             );
                         });
                     });
@@ -1203,7 +1232,7 @@ impl TuneForgeApp {
                                 ui.label(
                                     RichText::new(truncate(&p.display().to_string(), 90))
                                         .size(10.5)
-                                        .color(t::FAINT),
+                                        .color(t::faint()),
                                 );
                             });
                         }
@@ -1251,7 +1280,7 @@ impl TuneForgeApp {
             });
             if let Some(msg) = &self.startup.msg {
                 ui.add_space(4.0);
-                ui.label(RichText::new(msg).size(11.5).color(t::YELLOW));
+                ui.label(RichText::new(msg).size(11.5).color(t::warning()));
             }
             ui.add_space(6.0);
             t::divider(ui);
@@ -1293,18 +1322,18 @@ impl TuneForgeApp {
                         }
                     }
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(&e.name).size(13.0).color(t::TEXT));
+                        ui.label(RichText::new(&e.name).size(13.0).color(t::text()));
                         ui.label(
                             RichText::new(truncate(&e.command, 72))
                                 .size(10.5)
-                                .color(t::FAINT),
+                                .color(t::faint()),
                         );
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         t::pill(
                             ui,
                             &e.location,
-                            if e.can_toggle { t::BLUE } else { t::MUTED },
+                            if e.can_toggle { t::info() } else { t::muted() },
                         );
                     });
                 });
@@ -1358,7 +1387,7 @@ impl TuneForgeApp {
                                 egui::Button::new(RichText::new(label).size(11.5).color(if on {
                                     t::accent()
                                 } else {
-                                    t::MUTED
+                                    t::muted()
                                 }))
                                 .fill(if on {
                                     t::accent_soft()
@@ -1385,19 +1414,19 @@ impl TuneForgeApp {
             ui.add_space(6.0);
 
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Процесс").size(10.5).color(t::FAINT));
+                ui.label(RichText::new("Процесс").size(10.5).color(t::faint()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_sized(
                         [96.0, 18.0],
-                        egui::Label::new(RichText::new("Действие").size(10.5).color(t::FAINT)),
+                        egui::Label::new(RichText::new("Действие").size(10.5).color(t::faint())),
                     );
                     ui.add_sized(
                         [90.0, 18.0],
-                        egui::Label::new(RichText::new("Память").size(10.5).color(t::FAINT)),
+                        egui::Label::new(RichText::new("Память").size(10.5).color(t::faint())),
                     );
                     ui.add_sized(
                         [56.0, 18.0],
-                        egui::Label::new(RichText::new("CPU").size(10.5).color(t::FAINT)),
+                        egui::Label::new(RichText::new("CPU").size(10.5).color(t::faint())),
                     );
                 });
             });
@@ -1410,11 +1439,11 @@ impl TuneForgeApp {
                     let mut kill: Option<u32> = None;
                     for p in procs.iter().take(80) {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(&p.name).size(12.0).color(t::TEXT));
+                            ui.label(RichText::new(&p.name).size(12.0).color(t::text()));
                             ui.label(
                                 RichText::new(format!("PID {}", p.pid))
                                     .size(10.0)
-                                    .color(t::FAINT),
+                                    .color(t::faint()),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if t::button_sized(ui, Icon::X, "Завершить", t::BtnKind::Link, 96.0)
@@ -1427,7 +1456,7 @@ impl TuneForgeApp {
                                     egui::Label::new(
                                         RichText::new(t::fmt_bytes(p.mem))
                                             .size(11.5)
-                                            .color(t::MUTED),
+                                            .color(t::muted()),
                                     ),
                                 );
                                 ui.add_sized(
@@ -1536,7 +1565,7 @@ impl TuneForgeApp {
                     .color(t::accent()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    t::pill(ui, "удаление в Корзину", t::GREEN);
+                    t::pill(ui, "удаление в Корзину", t::success());
                 });
             });
             ui.add_space(4.0);
@@ -1545,23 +1574,23 @@ impl TuneForgeApp {
                     "Недавние документы и эскизы перемещаются в Корзину. DNS-кэш и буфер очищаются сразу, без возможности отмены.",
                 )
                 .size(11.0)
-                .color(t::MUTED),
+                .color(t::muted()),
             );
             if let Some(rep) = &self.privacy.last_report {
                 ui.add_space(10.0);
                 let ok = rep.errors == 0;
                 egui::Frame::none()
                     .fill(if ok {
-                        t::GREEN.gamma_multiply(0.10)
+                        t::success().gamma_multiply(0.10)
                     } else {
-                        t::YELLOW.gamma_multiply(0.10)
+                        t::warning().gamma_multiply(0.10)
                     })
                     .stroke(Stroke::new(
                         1.0_f32,
                         if ok {
-                            t::GREEN.gamma_multiply(0.35)
+                            t::success().gamma_multiply(0.35)
                         } else {
-                            t::YELLOW.gamma_multiply(0.35)
+                            t::warning().gamma_multiply(0.35)
                         },
                     ))
                     .rounding(Rounding::same(10.0))
@@ -1579,7 +1608,7 @@ impl TuneForgeApp {
                         if rep.errors > 0 {
                             text.push_str(&format!(" · ошибок: {}", rep.errors));
                         }
-                        ui.label(RichText::new(text).size(11.5).color(t::TEXT));
+                        ui.label(RichText::new(text).size(11.5).color(t::text()));
                     });
             }
         });
@@ -1600,7 +1629,7 @@ impl TuneForgeApp {
                 let on = selected.contains(action);
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(action.title()).size(13.0).color(t::TEXT));
+                        ui.label(RichText::new(action.title()).size(13.0).color(t::text()));
                         let detail = match action {
                             privacy::Action::Recent => format!(
                                 "{} · {}",
@@ -1635,7 +1664,7 @@ impl TuneForgeApp {
                                 format!("{} · выполняется сразу", action.desc())
                             }
                         };
-                        ui.label(RichText::new(detail).size(10.8).color(t::FAINT));
+                        ui.label(RichText::new(detail).size(10.8).color(t::faint()));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let label = if on { "Убрать" } else { "Выбрать" };
@@ -1649,7 +1678,7 @@ impl TuneForgeApp {
                             } else {
                                 "пропущено"
                             },
-                            if on { t::GREEN } else { t::MUTED },
+                            if on { t::success() } else { t::muted() },
                         );
                     });
                 });
@@ -1669,11 +1698,11 @@ impl TuneForgeApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Рекламный ID").size(13.0).color(t::TEXT));
+                    ui.label(RichText::new("Рекламный ID").size(13.0).color(t::text()));
                     ui.label(
                         RichText::new("Используется приложениями для персонализации рекламы")
                             .size(10.8)
-                            .color(t::FAINT),
+                            .color(t::faint()),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1699,9 +1728,9 @@ impl TuneForgeApp {
                             "включён"
                         },
                         if self.privacy.ads_off {
-                            t::GREEN
+                            t::success()
                         } else {
-                            t::MUTED
+                            t::muted()
                         },
                     );
                 });
@@ -1709,11 +1738,15 @@ impl TuneForgeApp {
             t::divider(ui);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Подсказки в Пуске").size(13.0).color(t::TEXT));
+                    ui.label(
+                        RichText::new("Подсказки в Пуске")
+                            .size(13.0)
+                            .color(t::text()),
+                    );
                     ui.label(
                         RichText::new("Рекомендации, промо и «советы» Windows в меню Пуск")
                             .size(10.8)
-                            .color(t::FAINT),
+                            .color(t::faint()),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1739,9 +1772,9 @@ impl TuneForgeApp {
                             "включены"
                         },
                         if self.privacy.suggestions_off {
-                            t::GREEN
+                            t::success()
                         } else {
-                            t::MUTED
+                            t::muted()
                         },
                     );
                 });
@@ -1754,7 +1787,7 @@ impl TuneForgeApp {
                 "Изменения рекламного ID и подсказок применяются сразу и не требуют прав администратора. TuneForge не отправляет данные в сеть.",
             )
             .size(10.5)
-            .color(t::FAINT),
+            .color(t::faint()),
         );
 
         if rescan {
@@ -1822,14 +1855,14 @@ impl TuneForgeApp {
                     ui.label(
                         RichText::new(format!("Выбрано категорий: {}", chosen.len()))
                             .font(t::bold(15.0))
-                            .color(t::TEXT),
+                            .color(t::text()),
                     );
                     ui.add_space(6.0);
                     for action in &chosen {
                         ui.label(
                             RichText::new(format!("• {}", action.title()))
                                 .size(11.5)
-                                .color(t::MUTED),
+                                .color(t::muted()),
                         );
                     }
                     ui.add_space(8.0);
@@ -1838,7 +1871,7 @@ impl TuneForgeApp {
                             "Недавние документы и эскизы можно восстановить из Корзины. Сброс DNS и очистка буфера необратимы; для DNS Windows покажет запрос UAC.",
                         )
                         .size(10.5)
-                        .color(t::YELLOW),
+                        .color(t::warning()),
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
@@ -1929,7 +1962,7 @@ impl TuneForgeApp {
                 });
                 if let Some(b) = &busy {
                     ui.add(egui::Spinner::new().size(14.0).color(t::accent()));
-                    ui.label(RichText::new(b).size(11.5).color(t::MUTED));
+                    ui.label(RichText::new(b).size(11.5).color(t::muted()));
                 }
             });
             ui.add_space(8.0);
@@ -1937,7 +1970,7 @@ impl TuneForgeApp {
             let restore = self.optimize.restore;
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Точка восстановления").size(12.0).color(t::TEXT));
+                    ui.label(RichText::new("Точка восстановления").size(12.0).color(t::text()));
                     ui.label(
                         RichText::new(if restore == Some(false) {
                             "Защита системы выключена — включи её в свойствах системы"
@@ -1945,7 +1978,7 @@ impl TuneForgeApp {
                             "Checkpoint-Computer · Windows покажет UAC"
                         })
                         .size(10.2)
-                        .color(t::FAINT),
+                        .color(t::faint()),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1956,9 +1989,9 @@ impl TuneForgeApp {
                     });
                     ui.add_space(6.0);
                     match restore {
-                        Some(true) => t::pill(ui, "включена", t::GREEN),
-                        Some(false) => t::pill(ui, "выключена", t::MUTED),
-                        None => t::pill(ui, "неизвестно", t::FAINT),
+                        Some(true) => t::pill(ui, "включена", t::success()),
+                        Some(false) => t::pill(ui, "выключена", t::muted()),
+                        None => t::pill(ui, "неизвестно", t::faint()),
                     }
                 });
             });
@@ -1986,8 +2019,8 @@ impl TuneForgeApp {
                 }
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(preset.label()).size(13.0).color(t::TEXT));
-                        ui.label(RichText::new(preset.desc()).size(10.8).color(t::FAINT));
+                        ui.label(RichText::new(preset.label()).size(13.0).color(t::text()));
+                        ui.label(RichText::new(preset.desc()).size(10.8).color(t::faint()));
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if t::button(ui, Icon::Bolt, "Включить", t::BtnKind::Ghost).clicked()
@@ -1995,7 +2028,7 @@ impl TuneForgeApp {
                             preset_click = Some(*preset);
                         }
                         if *preset != optimize::GamePreset::System {
-                            t::pill(ui, "закрывает приложения", t::YELLOW);
+                            t::pill(ui, "закрывает приложения", t::warning());
                         }
                     });
                 });
@@ -2043,7 +2076,7 @@ impl TuneForgeApp {
                     ui.label(
                         RichText::new(format!("Режим «{}»", preset.label()))
                             .font(t::bold(16.0))
-                            .color(t::TEXT),
+                            .color(t::text()),
                     );
                     ui.add_space(4.0);
                     let chosen_count = self
@@ -2065,7 +2098,7 @@ impl TuneForgeApp {
                                 "Запущенных браузеров и фоновых приложений не найдено — применятся только системные настройки.",
                             )
                             .size(11.5)
-                            .color(t::MUTED),
+                            .color(t::muted()),
                         );
                     } else {
                         ui.label(
@@ -2074,7 +2107,7 @@ impl TuneForgeApp {
                                 t::fmt_bytes(chosen_ram)
                             ))
                             .size(11.5)
-                            .color(t::MUTED),
+                            .color(t::muted()),
                         );
                         ui.horizontal(|ui| {
                             if t::button(ui, Icon::X, "Снять все", t::BtnKind::Link).clicked() {
@@ -2107,7 +2140,7 @@ impl TuneForgeApp {
                                         }
                                         ui.add_space(2.0);
                                         ui.label(
-                                            RichText::new(&c.name).size(11.2).color(t::TEXT),
+                                            RichText::new(&c.name).size(11.2).color(t::text()),
                                         );
                                         ui.with_layout(
                                             Layout::right_to_left(Align::Center),
@@ -2115,7 +2148,7 @@ impl TuneForgeApp {
                                                 ui.label(
                                                     RichText::new(t::fmt_bytes(c.memory))
                                                         .size(10.5)
-                                                        .color(t::FAINT),
+                                                        .color(t::faint()),
                                                 );
                                             },
                                         );
@@ -2128,7 +2161,7 @@ impl TuneForgeApp {
                                 "Сними галочку, чтобы оставить приложение открытым. Несохранённые вкладки закрытых программ будут потеряны.",
                             )
                             .size(10.5)
-                            .color(t::YELLOW),
+                            .color(t::warning()),
                         );
                     }
                     ui.add_space(12.0);
@@ -2266,7 +2299,7 @@ impl TuneForgeApp {
                 .unwrap_or(false);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("План питания").size(13.0).color(t::TEXT));
+                    ui.label(RichText::new("План питания").size(13.0).color(t::text()));
                     ui.label(
                         RichText::new(truncate(
                             &format!(
@@ -2275,7 +2308,7 @@ impl TuneForgeApp {
                             92,
                         ))
                         .size(10.8)
-                        .color(t::FAINT),
+                        .color(t::faint()),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2298,7 +2331,7 @@ impl TuneForgeApp {
                         });
                     }
                     ui.add_space(6.0);
-                    t::pill(ui, "нужен админ", t::YELLOW);
+                    t::pill(ui, "нужен админ", t::warning());
                 });
             });
         });
@@ -2309,7 +2342,7 @@ impl TuneForgeApp {
                 "Совет: после смены плана питания и Game Mode запусти игру заново. Все изменения можно откатить кнопкой «Сбросить к Windows».",
             )
             .size(10.8)
-            .color(t::FAINT),
+            .color(t::faint()),
         );
 
         match act {
@@ -2441,7 +2474,7 @@ impl TuneForgeApp {
                     ui.add(egui::Spinner::new().size(14.0).color(t::accent()));
                 }
                 if !status.is_empty() {
-                    ui.label(RichText::new(status).size(11.5).color(t::MUTED));
+                    ui.label(RichText::new(status).size(11.5).color(t::muted()));
                 }
             });
         });
@@ -2476,7 +2509,7 @@ impl TuneForgeApp {
                     ui.label(
                         RichText::new(format!("Найдено обновлений: {count}"))
                             .size(11.0)
-                            .color(t::MUTED),
+                            .color(t::muted()),
                     );
                     ui.add_space(8.0);
                     for (i, it) in items.iter().enumerate() {
@@ -2490,8 +2523,8 @@ impl TuneForgeApp {
                                 Vec2::new(name_w, 36.0),
                                 Layout::top_down(Align::LEFT),
                                 |ui| {
-                                    ui.label(RichText::new(&it.name).size(12.5).color(t::TEXT));
-                                    ui.label(RichText::new(&it.id).size(10.0).color(t::FAINT));
+                                    ui.label(RichText::new(&it.name).size(12.5).color(t::text()));
+                                    ui.label(RichText::new(&it.id).size(10.0).color(t::faint()));
                                 },
                             );
                             let used = ui.cursor().left() - x_start;
@@ -2499,9 +2532,9 @@ impl TuneForgeApp {
                                 ui.add_space(name_w - used);
                             }
                             ui.add_space(6.0);
-                            ui.label(RichText::new(&it.current).size(11.0).color(t::MUTED));
-                            ui.label(RichText::new("→").size(11.0).color(t::FAINT));
-                            t::pill(ui, &it.available, t::GREEN);
+                            ui.label(RichText::new(&it.current).size(11.0).color(t::muted()));
+                            ui.label(RichText::new("→").size(11.0).color(t::faint()));
+                            t::pill(ui, &it.available, t::success());
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if t::button_sized(
                                     ui,
@@ -2547,11 +2580,39 @@ impl TuneForgeApp {
                 ui,
                 Icon::Image,
                 "Оформление",
-                "Aurora — новый дизайн, классика возвращает прежнюю оранжевую тему",
+                "Шесть тем: светлая Alloy по умолчанию, тёмные Pulse и Ember, а также прежние Atelier, Aurora и Классика.",
             );
             ui.add_space(10.0);
             let current = t::theme_id();
             let options = [
+                (
+                    t::ThemeId::Alloy,
+                    "Alloy",
+                    "Светлая приборная панель: прохладный туман, белые карточки, минеральный тил",
+                    Color32::from_rgb(0x12, 0x67, 0x5E),
+                    Color32::from_rgb(0x58, 0x6C, 0x9B),
+                ),
+                (
+                    t::ThemeId::Pulse,
+                    "Pulse",
+                    "Тёмная телеметрическая консоль: циановые графики и плотные таблицы процессов",
+                    Color32::from_rgb(0x6C, 0xE0, 0xFA),
+                    Color32::from_rgb(0xB5, 0xAB, 0xF9),
+                ),
+                (
+                    t::ThemeId::Ember,
+                    "Ember",
+                    "Тёплый уголь: персиковый акцент, карточки действий и подтверждение перед изменением",
+                    Color32::from_rgb(0xFF, 0xBA, 0x94),
+                    Color32::from_rgb(0x99, 0xCD, 0xB6),
+                ),
+                (
+                    t::ThemeId::Atelier,
+                    "Atelier",
+                    "Графит, шампань и приборная панель с живыми показателями",
+                    Color32::from_rgb(212, 185, 134),
+                    Color32::from_rgb(69, 123, 105),
+                ),
                 (
                     t::ThemeId::Aurora,
                     "Aurora",
@@ -2567,32 +2628,32 @@ impl TuneForgeApp {
                     Color32::from_rgb(0x4D, 0xA3, 0xFF),
                 ),
             ];
-            ui.columns(2, |cols| {
-                for (i, (id, title, desc, c1, c2)) in options.iter().enumerate() {
-                    t::card_selectable(current == *id).show(&mut cols[i], |ui| {
-                        ui.label(RichText::new(*title).font(t::bold(16.0)).color(t::TEXT));
-                        ui.label(RichText::new(*desc).size(10.8).color(t::MUTED));
-                        ui.add_space(8.0);
-                        let (rect, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 26.0),
-                            Sense::hover(),
-                        );
-                        let mid = rect.center().x;
-                        let left = egui::Rect::from_min_max(rect.min, pos2(mid, rect.max.y));
-                        let right = egui::Rect::from_min_max(pos2(mid, rect.min.y), rect.max);
-                        ui.painter().rect_filled(left, Rounding::same(8.0), *c1);
-                        ui.painter().rect_filled(right, Rounding::same(8.0), *c2);
-                        ui.add_space(8.0);
-                        if current == *id {
-                            t::pill(ui, "активна", t::GREEN);
-                        } else if t::button(ui, Icon::Gear, "Применить", t::BtnKind::Ghost)
-                            .clicked()
-                        {
-                            theme_choice = Some(*id);
-                        }
-                    });
-                }
-            });
+            // Six cards: two balanced rows of three instead of six cramped columns.
+            for row in options.chunks(3) {
+                ui.columns(row.len(), |cols| {
+                    for (i, (id, title, desc, c1, c2)) in row.iter().enumerate() {
+                        t::card_selectable(current == *id).show(&mut cols[i], |ui| {
+                            ui.label(RichText::new(*title).font(t::bold(16.0)).color(t::text()));
+                            ui.label(RichText::new(*desc).size(10.8).color(t::muted()));
+                            ui.add_space(8.0);
+                            shell::theme_swatch(ui, *id, *c1, *c2);
+                            ui.add_space(8.0);
+                            if current == *id {
+                                t::pill(ui, "активна", t::success());
+                            } else {
+                                let apply = match *id {
+                                    t::ThemeId::Classic => "Включить Классику".to_owned(),
+                                    other => format!("Включить {}", t::display_name(other)),
+                                };
+                                if ui.button(apply).clicked() {
+                                    theme_choice = Some(*id);
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.add_space(10.0);
+            }
         });
 
         ui.add_space(10.0);
@@ -2607,13 +2668,13 @@ impl TuneForgeApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Автозагрузка").size(13.0).color(t::TEXT));
+                    ui.label(RichText::new("Автозагрузка").size(13.0).color(t::text()));
                     ui.label(
                         RichText::new(
                             "Добавляет TuneForge в HKCU\\...\\Run — без прав администратора",
                         )
                         .size(10.8)
-                        .color(t::FAINT),
+                        .color(t::faint()),
                     );
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2622,13 +2683,13 @@ impl TuneForgeApp {
                         {
                             autostart_toggle = Some(false);
                         }
-                        t::pill(ui, "включён", t::GREEN);
+                        t::pill(ui, "включён", t::success());
                     } else {
                         if t::button(ui, Icon::Bolt, "Включить", t::BtnKind::Primary).clicked()
                         {
                             autostart_toggle = Some(true);
                         }
-                        t::pill(ui, "выключен", t::MUTED);
+                        t::pill(ui, "выключен", t::muted());
                     }
                 });
             });
@@ -2647,79 +2708,96 @@ impl TuneForgeApp {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Отчёт о системе").size(13.0).color(t::TEXT));
+                    ui.label(RichText::new("Отчёт о системе").size(13.0).color(t::text()));
                     match &self.last_report {
                         Some(path) => ui.label(
                             RichText::new(format!("Сохранён: {path}"))
                                 .size(10.5)
-                                .color(t::GREEN),
+                                .color(t::success()),
                         ),
                         None => ui.label(
                             RichText::new("Без телеметрии — файл остаётся на этом компьютере")
                                 .size(10.8)
-                                .color(t::FAINT),
+                                .color(t::faint()),
                         ),
                     };
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if t::button(ui, Icon::Download, "Сохранить", t::BtnKind::Ghost).clicked()
+                    if self.report_rx.is_some() {
+                        ui.spinner();
+                    } else if t::button(ui, Icon::Download, "Сохранить", t::BtnKind::Ghost)
+                        .clicked()
                     {
                         report_click = true;
                     }
                 });
             });
         });
-        if report_click {
-            match report::save_report() {
-                Ok(path) => {
-                    let shown = path.display().to_string();
-                    self.last_report = Some(shown.clone());
-                    self.notify(format!("Отчёт сохранён: {shown}"), true);
-                }
-                Err(e) => self.notify(e, false),
-            }
+        if report_click && self.report_rx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            self.report_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(report::save_report());
+            });
         }
-
         ui.add_space(10.0);
         ui.label(
-            RichText::new(
-                "Настройки сохраняются в %APPDATA%\\TuneForge\\settings.json. Тему можно вернуть в любой момент.",
-            )
-            .size(10.5)
-            .color(t::FAINT),
+            RichText::new("Выбор оформления сохраняется и после перезапуска.")
+                .size(10.5)
+                .color(t::faint()),
         );
 
         if let Some(id) = theme_choice {
-            t::set_theme(id);
-            t::apply_style(ui.ctx());
-            self.settings.theme = id;
-            settings::save(&self.settings);
-            self.notify(
-                format!(
-                    "Тема: {}",
-                    match id {
-                        t::ThemeId::Aurora => "Aurora",
-                        t::ThemeId::Classic => "Классика",
-                    }
-                ),
-                true,
-            );
+            self.apply_design(id, ui.ctx());
         }
         if let Some(on) = autostart_toggle {
-            match settings::set_autostart(on) {
-                Ok(()) => {
-                    self.autostart = on;
-                    self.notify(
-                        if on {
-                            "Автозапуск включён"
-                        } else {
-                            "Автозапуск выключен"
-                        },
-                        true,
-                    );
-                }
-                Err(e) => self.notify(e, false),
+            self.update_autostart(on);
+        }
+    }
+    fn poll_report(&mut self) {
+        let Some(rx) = &self.report_rx else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Сохранение отчёта прервано".into()),
+        };
+        self.report_rx = None;
+        match result {
+            Ok(path) => {
+                let shown = path.display().to_string();
+                self.last_report = Some(shown.clone());
+                self.notify(format!("Отчёт сохранён: {shown}"), true);
             }
+            Err(e) => self.notify(e, false),
+        }
+    }
+
+    fn apply_design(&mut self, id: t::ThemeId, ctx: &egui::Context) {
+        let mut next = self.settings.clone();
+        next.theme = id;
+        if let Err(err) = settings::save(&next) {
+            self.notify(format!("Не удалось сохранить оформление: {err}"), false);
+            return;
+        }
+        self.settings = next;
+        t::set_theme(id);
+        t::apply_style(ctx);
+        self.notify(format!("Тема: {}", t::display_name(id)), true);
+    }
+    fn update_autostart(&mut self, on: bool) {
+        match settings::set_autostart(on) {
+            Ok(()) => {
+                self.autostart = on;
+                self.notify(
+                    if on {
+                        "Автозапуск включён"
+                    } else {
+                        "Автозапуск выключен"
+                    },
+                    true,
+                );
+            }
+            Err(e) => self.notify(e, false),
         }
     }
 
@@ -2792,11 +2870,11 @@ impl TuneForgeApp {
                 );
                 ui.add_space(8.0);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("TuneForge").font(t::bold(22.0)).color(t::TEXT));
+                    ui.label(RichText::new("TuneForge").font(t::bold(22.0)).color(t::text()));
                     ui.label(
-                        RichText::new("v0.9.0 · открытый проект · MIT License")
+                        RichText::new(concat!("v",env!("CARGO_PKG_VERSION")," · открытый проект · MIT License"))
                             .size(11.5)
-                            .color(t::MUTED),
+                            .color(t::muted()),
                     );
                 });
             });
@@ -2809,7 +2887,7 @@ impl TuneForgeApp {
                      вы можете восстановить любой файл.",
                 )
                 .size(12.5)
-                .color(t::MUTED),
+                .color(t::muted()),
             );
             ui.add_space(10.0);
             t::divider(ui);
@@ -2817,7 +2895,7 @@ impl TuneForgeApp {
             ui.label(
                 RichText::new("Сделано на Rust + egui · один бинарник · без телеметрии")
                     .size(12.0)
-                    .color(t::TEXT),
+                    .color(t::text()),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
@@ -2832,7 +2910,7 @@ impl TuneForgeApp {
                      но проверяйте списки перед удалением.",
                 )
                 .size(11.0)
-                .color(t::YELLOW),
+                .color(t::warning()),
             );
         });
 
@@ -2853,12 +2931,16 @@ impl TuneForgeApp {
                 ui.label(
                     RichText::new(format!("Установлена v{}", selfupdate::current_version()))
                         .size(12.5)
-                        .color(t::TEXT),
+                        .color(t::text()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if self.self_upd.busy_check {
                         ui.add(egui::Spinner::new().size(14.0).color(t::accent()));
-                        ui.label(RichText::new("Проверка GitHub…").size(11.0).color(t::MUTED));
+                        ui.label(
+                            RichText::new("Проверка GitHub…")
+                                .size(11.0)
+                                .color(t::muted()),
+                        );
                     }
                     ui.add_enabled_ui(
                         !self.self_upd.busy_check && !self.self_upd.downloading,
@@ -2878,7 +2960,7 @@ impl TuneForgeApp {
                 ui.label(
                     RichText::new(format!("Не удалось проверить: {err}"))
                         .size(11.0)
-                        .color(t::RED),
+                        .color(t::danger()),
                 );
             }
 
@@ -2889,7 +2971,7 @@ impl TuneForgeApp {
                         RichText::new(format!("Доступна {} · {}", info.tag, info.name))
                             .size(13.0)
                             .font(t::bold(13.0))
-                            .color(t::GREEN),
+                            .color(t::success()),
                     );
                     if !info.notes.is_empty() {
                         ui.add_space(4.0);
@@ -2899,7 +2981,7 @@ impl TuneForgeApp {
                                 260,
                             ))
                             .size(10.8)
-                            .color(t::MUTED),
+                            .color(t::muted()),
                         );
                     }
                     ui.add_space(8.0);
@@ -2922,13 +3004,13 @@ impl TuneForgeApp {
                         }
                     });
                 } else {
-                    t::pill(ui, "актуально", t::GREEN);
+                    t::pill(ui, "актуально", t::success());
                     ui.label(
                         RichText::new(
                             "Установлена последняя версия — можно спокойно пользоваться.",
                         )
                         .size(11.0)
-                        .color(t::MUTED),
+                        .color(t::muted()),
                     );
                 }
             }
@@ -2959,7 +3041,7 @@ impl TuneForgeApp {
                 ui.label(
                     RichText::new(format!("Установщик: {}", path.display()))
                         .size(10.5)
-                        .color(t::FAINT),
+                        .color(t::faint()),
                 );
                 ui.add_space(4.0);
                 if t::button(
@@ -3027,7 +3109,7 @@ impl TuneForgeApp {
                         } else {
                             "выключена"
                         },
-                        if on { t::GREEN } else { t::MUTED },
+                        if on { t::success() } else { t::muted() },
                     );
                     if toggle {
                         let res = if on {
@@ -3071,7 +3153,7 @@ impl TuneForgeApp {
                     ),
                     None => "Ещё не запускалась.".to_string(),
                 };
-                ui.label(RichText::new(line).size(11.0).color(t::MUTED));
+                ui.label(RichText::new(line).size(11.0).color(t::muted()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let mut run = false;
                     ui.add_enabled_ui(!running, |ui| {
@@ -3168,11 +3250,11 @@ impl TuneForgeApp {
         }
         let score = score.clamp(35, 100);
         let color = if score >= 85 {
-            t::GREEN
+            t::success()
         } else if score >= 65 {
-            t::YELLOW
+            t::warning()
         } else {
-            t::RED
+            t::danger()
         };
         let rating = if score >= 85 {
             "Отлично"
@@ -3198,7 +3280,7 @@ impl TuneForgeApp {
                     ui.label(
                         RichText::new("Состояние системы")
                             .font(t::bold(16.0))
-                            .color(t::TEXT),
+                            .color(t::text()),
                     );
                     ui.label(RichText::new(rating).size(11.5).color(color));
                     ui.add_space(3.0);
@@ -3206,7 +3288,7 @@ impl TuneForgeApp {
                         ui.label(
                             RichText::new("Проблем не найдено — система в хорошей форме.")
                                 .size(11.5)
-                                .color(t::MUTED),
+                                .color(t::muted()),
                         );
                     } else {
                         for (icon, text, page) in tips.iter() {
@@ -3219,13 +3301,13 @@ impl TuneForgeApp {
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                    t::pill(ui, &self.monitor.os_name(), t::MUTED);
+                    t::pill(ui, &self.monitor.os_name(), t::muted());
                     ui.add_space(2.0);
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new(truncate(&self.monitor.cpu_brand(), 26))
                                 .size(10.5)
-                                .color(t::FAINT),
+                                .color(t::faint()),
                         );
                         ui.label(
                             RichText::new(format!(
@@ -3234,7 +3316,7 @@ impl TuneForgeApp {
                                 t::fmt_bytes(self.monitor.disk_total)
                             ))
                             .size(10.5)
-                            .color(t::FAINT),
+                            .color(t::faint()),
                         );
                     });
                 });
@@ -3310,7 +3392,7 @@ impl TuneForgeApp {
                         }
                     });
                     if busy {
-                        if t::button_colored(ui, Icon::X, "Отмена", t::BtnKind::Link, t::MUTED)
+                        if t::button_colored(ui, Icon::X, "Отмена", t::BtnKind::Link, t::muted())
                             .clicked()
                         {
                             cancel = true;
@@ -3333,7 +3415,7 @@ impl TuneForgeApp {
                         t::fmt_bytes(scanned_now)
                     ))
                     .size(11.5)
-                    .color(t::MUTED),
+                    .color(t::muted()),
                 );
             }
             ui.add_space(8.0);
@@ -3345,7 +3427,7 @@ impl TuneForgeApp {
             let bar_w = ui.available_width();
             let (rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 14.0), Sense::hover());
             let p = ui.painter();
-            p.rect_filled(rect, Rounding::same(7.0), t::STROKE);
+            p.rect_filled(rect, Rounding::same(7.0), t::stroke());
             let mut fill = rect;
             fill.set_width(rect.width() * frac.clamp(0.0, 1.0));
             p.rect_filled(fill, Rounding::same(7.0), t::accent());
@@ -3357,7 +3439,7 @@ impl TuneForgeApp {
                         t::fmt_bytes(total)
                     ))
                     .size(11.5)
-                    .color(t::TEXT),
+                    .color(t::text()),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
@@ -3366,7 +3448,7 @@ impl TuneForgeApp {
                             t::fmt_bytes(total.saturating_sub(used))
                         ))
                         .size(11.5)
-                        .color(t::GREEN),
+                        .color(t::success()),
                     );
                 });
             });
@@ -3374,7 +3456,14 @@ impl TuneForgeApp {
 
         ui.add_space(6.0);
         if let Some(slices) = self.disk.slices.clone() {
-            let colors = [t::accent(), t::BLUE, t::GREEN, t::PURPLE, t::YELLOW, t::RED];
+            let colors = [
+                t::accent(),
+                t::info(),
+                t::success(),
+                t::PURPLE,
+                t::warning(),
+                t::danger(),
+            ];
             let sum: u64 = slices.iter().map(|s| s.bytes).sum();
             t::card().show(ui, |ui| {
                 t::heading_icon(
@@ -3388,7 +3477,7 @@ impl TuneForgeApp {
                 let (rect, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 16.0), Sense::hover());
                 let p = ui.painter();
-                p.rect_filled(rect, Rounding::same(8.0), t::STROKE);
+                p.rect_filled(rect, Rounding::same(8.0), t::stroke());
                 let denom = used.max(1) as f32;
                 let mut x = rect.left();
                 for (i, s) in slices.iter().enumerate() {
@@ -3416,14 +3505,14 @@ impl TuneForgeApp {
                             Rounding::same(3.0),
                             colors[i % colors.len()],
                         );
-                        ui.label(RichText::new(&s.label).size(12.5).color(t::TEXT));
+                        ui.label(RichText::new(&s.label).size(12.5).color(t::text()));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if t::button_colored(
                                 ui,
                                 Icon::Folder,
                                 "Открыть",
                                 t::BtnKind::Link,
-                                t::MUTED,
+                                t::muted(),
                             )
                             .clicked()
                             {
@@ -3433,13 +3522,13 @@ impl TuneForgeApp {
                             ui.label(
                                 RichText::new(format!("{:.0}%", s.bytes as f32 / denom * 100.0))
                                     .size(11.0)
-                                    .color(t::MUTED),
+                                    .color(t::muted()),
                             );
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(t::fmt_bytes(s.bytes))
                                     .size(12.0)
-                                    .color(t::TEXT),
+                                    .color(t::text()),
                             );
                         });
                     });
@@ -3455,18 +3544,18 @@ impl TuneForgeApp {
                         ui.painter().rect_filled(
                             dot.shrink(2.0),
                             Rounding::same(3.0),
-                            t::STROKE_HI,
+                            t::stroke_hi(),
                         );
                         ui.label(
                             RichText::new("Прочее (pagefile, системные файлы, скрытые папки)")
                                 .size(11.5)
-                                .color(t::MUTED),
+                                .color(t::muted()),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(t::fmt_bytes(used - sum))
                                     .size(12.0)
-                                    .color(t::MUTED),
+                                    .color(t::muted()),
                             );
                         });
                     });
@@ -3561,8 +3650,14 @@ impl TuneForgeApp {
                     }
                 }
                 if count > 0
-                    && t::button_colored(ui, Icon::Trash, "Уничтожить", t::BtnKind::Ghost, t::RED)
-                        .clicked()
+                    && t::button_colored(
+                        ui,
+                        Icon::Trash,
+                        "Уничтожить",
+                        t::BtnKind::Ghost,
+                        t::danger(),
+                    )
+                    .clicked()
                 {
                     self.shred.confirm = true;
                 }
@@ -3570,12 +3665,12 @@ impl TuneForgeApp {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if busy {
                     ui.add(egui::Spinner::new().size(14.0).color(t::accent()));
-                    ui.label(RichText::new("Уничтожение…").size(11.5).color(t::MUTED));
+                    ui.label(RichText::new("Уничтожение…").size(11.5).color(t::muted()));
                 } else if count > 0 {
                     ui.label(
                         RichText::new(format!("{count} файлов · {}", t::fmt_bytes(total)))
                             .size(11.0)
-                            .color(t::MUTED),
+                            .color(t::muted()),
                     );
                 }
             });
@@ -3597,7 +3692,7 @@ impl TuneForgeApp {
                         t::fmt_bytes(self.shred.total)
                     ))
                     .size(12.0)
-                    .color(t::TEXT),
+                    .color(t::text()),
                 );
                 ui.add_space(8.0);
                 ui.add(
@@ -3617,7 +3712,7 @@ impl TuneForgeApp {
                     ui.label(
                         RichText::new("Перетащи файлы сюда")
                             .font(t::bold(18.0))
-                            .color(t::TEXT),
+                            .color(t::text()),
                     );
                     ui.add_space(6.0);
                     ui.label(
@@ -3625,7 +3720,7 @@ impl TuneForgeApp {
                             "Или нажми «Выбрать файлы». Содержимое будет перезаписано случайными данными и удалено.",
                         )
                         .size(11.5)
-                        .color(t::MUTED),
+                        .color(t::muted()),
                     );
                     ui.add_space(28.0);
                 });
@@ -3647,13 +3742,21 @@ impl TuneForgeApp {
                         .unwrap_or_else(|| path.display().to_string());
                     let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(truncate(&name, 64)).size(12.0).color(t::TEXT));
+                        ui.label(
+                            RichText::new(truncate(&name, 64))
+                                .size(12.0)
+                                .color(t::text()),
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if t::button(ui, Icon::X, "", t::BtnKind::Link).clicked() {
                                 remove = Some(i);
                             }
                             ui.add_space(4.0);
-                            ui.label(RichText::new(t::fmt_bytes(size)).size(10.5).color(t::MUTED));
+                            ui.label(
+                                RichText::new(t::fmt_bytes(size))
+                                    .size(10.5)
+                                    .color(t::muted()),
+                            );
                         });
                     });
                     if i + 1 < count {
@@ -3671,7 +3774,7 @@ impl TuneForgeApp {
             ui.label(
                 RichText::new(format!("Папки и ссылки пропущены: {}", self.shred.skipped))
                     .size(10.5)
-                    .color(t::FAINT),
+                    .color(t::faint()),
             );
         }
         ui.add_space(8.0);
@@ -3680,7 +3783,7 @@ impl TuneForgeApp {
                 "Важно: на SSD и дисках с копированием при записи гарантировать физическую перезапись нельзя — используй полное шифрование диска для чувствительных данных.",
             )
             .size(10.5)
-            .color(t::FAINT),
+            .color(t::faint()),
         );
 
         if self.shred.confirm {
@@ -3695,7 +3798,7 @@ impl TuneForgeApp {
                     ui.label(
                         RichText::new(format!("Уничтожить файлов: {count}?"))
                             .font(t::bold(16.0))
-                            .color(t::TEXT),
+                            .color(t::text()),
                     );
                     ui.add_space(6.0);
                     ui.label(
@@ -3704,7 +3807,7 @@ impl TuneForgeApp {
                             t::fmt_bytes(total)
                         ))
                         .size(11.5)
-                        .color(t::MUTED),
+                        .color(t::muted()),
                     );
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
@@ -3716,7 +3819,7 @@ impl TuneForgeApp {
                             Icon::Trash,
                             "Уничтожить",
                             t::BtnKind::Ghost,
-                            t::RED,
+                            t::danger(),
                         )
                         .clicked()
                         {
@@ -3779,14 +3882,14 @@ impl TuneForgeApp {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if loading {
                         ui.add(egui::Spinner::new().size(14.0).color(t::accent()));
-                        ui.label(RichText::new("Загрузка…").size(11.0).color(t::MUTED));
+                        ui.label(RichText::new("Загрузка…").size(11.0).color(t::muted()));
                     }
                     if let Some(name) = &self.uninstalling {
                         ui.add(egui::Spinner::new().size(14.0).color(t::accent()));
                         ui.label(
                             RichText::new(format!("Удаление «{}»…", truncate(name, 28)))
                                 .size(11.0)
-                                .color(t::MUTED),
+                                .color(t::muted()),
                         );
                     }
                     if t::button(ui, Icon::Refresh, "Обновить", t::BtnKind::Ghost).clicked()
@@ -3803,7 +3906,7 @@ impl TuneForgeApp {
                         .desired_width(300.0),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    t::pill(ui, &format!("{} найдено", filtered.len()), t::BLUE);
+                    t::pill(ui, &format!("{} найдено", filtered.len()), t::info());
                 });
             });
             ui.add_space(4.0);
@@ -3826,7 +3929,7 @@ impl TuneForgeApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new(&a.name).size(13.0).color(t::TEXT));
+                                ui.label(RichText::new(&a.name).size(13.0).color(t::text()));
                                 let mut meta: Vec<String> = Vec::new();
                                 if !a.version.is_empty() {
                                     meta.push(a.version.clone());
@@ -3847,7 +3950,7 @@ impl TuneForgeApp {
                                 ui.label(
                                     RichText::new(truncate(&meta.join(" · "), 70))
                                         .size(10.5)
-                                        .color(t::FAINT),
+                                        .color(t::faint()),
                                 );
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3857,7 +3960,7 @@ impl TuneForgeApp {
                                         Icon::Trash,
                                         "Удалить",
                                         t::BtnKind::Link,
-                                        t::RED,
+                                        t::danger(),
                                     )
                                     .clicked()
                                     {
@@ -3870,7 +3973,7 @@ impl TuneForgeApp {
                                         Icon::Folder,
                                         "Папка",
                                         t::BtnKind::Link,
-                                        t::MUTED,
+                                        t::muted(),
                                     )
                                     .clicked()
                                 {
@@ -3879,11 +3982,17 @@ impl TuneForgeApp {
                                 if let Some(sz) = a.size_bytes {
                                     ui.add_space(4.0);
                                     ui.label(
-                                        RichText::new(t::fmt_bytes(sz)).size(11.0).color(t::MUTED),
+                                        RichText::new(t::fmt_bytes(sz))
+                                            .size(11.0)
+                                            .color(t::muted()),
                                     );
                                 }
                                 ui.add_space(6.0);
-                                let color = if a.scope == "HKCU" { t::BLUE } else { t::MUTED };
+                                let color = if a.scope == "HKCU" {
+                                    t::info()
+                                } else {
+                                    t::muted()
+                                };
                                 t::pill(ui, &a.scope, color);
                             });
                         });
@@ -3917,7 +4026,7 @@ impl TuneForgeApp {
                 ui.label(
                     RichText::new(format!("Удалить «{}»?", app.name))
                         .font(t::bold(16.0))
-                        .color(t::TEXT),
+                        .color(t::text()),
                 );
                 ui.add_space(6.0);
                 ui.label(
@@ -3927,7 +4036,7 @@ impl TuneForgeApp {
                         "Откроется штатный деинсталлятор. Следуй шагам мастера, чтобы завершить удаление."
                     })
                     .size(11.5)
-                    .color(t::MUTED),
+                    .color(t::muted()),
                 );
                 ui.add_space(4.0);
                 ui.label(
@@ -3935,14 +4044,14 @@ impl TuneForgeApp {
                         "Если приложение запущено, закрой его — иначе деинсталлятор может отменить удаление.",
                     )
                     .size(10.5)
-                    .color(t::YELLOW),
+                    .color(t::warning()),
                 );
                 if !app.publisher.is_empty() {
                     ui.add_space(4.0);
                     ui.label(
                         RichText::new(format!("Издатель: {}", app.publisher))
                             .size(10.5)
-                            .color(t::FAINT),
+                            .color(t::faint()),
                     );
                 }
                 ui.add_space(12.0);
@@ -3950,7 +4059,7 @@ impl TuneForgeApp {
                     if t::button(ui, Icon::X, "Отмена", t::BtnKind::Ghost).clicked() {
                         cancel = true;
                     }
-                    if t::button_colored(ui, Icon::Trash, "Удалить", t::BtnKind::Ghost, t::RED)
+                    if t::button_colored(ui, Icon::Trash, "Удалить", t::BtnKind::Ghost, t::danger())
                         .clicked()
                     {
                         confirm = true;
@@ -4275,23 +4384,34 @@ impl eframe::App for TuneForgeApp {
             self.last_tick = Instant::now();
         }
         self.poll();
+        self.poll_report();
 
+        let design = t::is_design();
         egui::SidePanel::left("sidebar")
-            .exact_width(222.0)
+            .exact_width(if design { 224.0 } else { 222.0 })
             .resizable(false)
             .frame(
                 egui::Frame::none()
                     .fill(t::sidebar())
-                    .inner_margin(egui::Margin::symmetric(14.0, 16.0)),
+                    .inner_margin(if design {
+                        egui::Margin::ZERO
+                    } else {
+                        egui::Margin::symmetric(14.0, 16.0)
+                    }),
             )
             .show(ctx, |ui| self.sidebar(ui));
 
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(t::bg())
-                    .inner_margin(egui::Margin::symmetric(26.0, 18.0)),
-            )
+            .frame(egui::Frame::none().fill(t::bg()).inner_margin(if design {
+                egui::Margin {
+                    left: 31.0,
+                    right: 35.0,
+                    top: 18.0,
+                    bottom: 20.0,
+                }
+            } else {
+                egui::Margin::symmetric(26.0, 18.0)
+            }))
             .show(ctx, |ui| self.central(ui));
 
         if let Some((msg, at, ok)) = &self.toast {
@@ -4300,22 +4420,22 @@ impl eframe::App for TuneForgeApp {
                     .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-26.0, -22.0))
                     .show(ctx, |ui| {
                         egui::Frame::none()
-                            .fill(t::CARD_HI)
+                            .fill(t::card_fill_hi())
                             .stroke(Stroke::new(
                                 1.0_f32,
                                 if *ok {
-                                    t::GREEN.gamma_multiply(0.5)
+                                    t::success().gamma_multiply(0.5)
                                 } else {
-                                    t::RED.gamma_multiply(0.5)
+                                    t::danger().gamma_multiply(0.5)
                                 },
                             ))
                             .rounding(Rounding::same(12.0))
                             .inner_margin(egui::Margin::symmetric(16.0, 11.0))
                             .show(ui, |ui| {
                                 ui.label(RichText::new(msg).size(12.0).color(if *ok {
-                                    t::TEXT
+                                    t::text()
                                 } else {
-                                    t::RED
+                                    t::danger()
                                 }));
                             });
                     });
@@ -4347,8 +4467,12 @@ fn opt_row(ui: &mut egui::Ui, title: &str, desc: &str, on: Option<bool>, action:
     let mut clicked = false;
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.label(RichText::new(title).size(13.0).color(t::TEXT));
-            ui.label(RichText::new(truncate(desc, 92)).size(10.8).color(t::FAINT));
+            ui.label(RichText::new(title).size(13.0).color(t::text()));
+            ui.label(
+                RichText::new(truncate(desc, 92))
+                    .size(10.8)
+                    .color(t::faint()),
+            );
         });
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if t::button(ui, Icon::Gear, action, t::BtnKind::Ghost).clicked() {
@@ -4356,9 +4480,9 @@ fn opt_row(ui: &mut egui::Ui, title: &str, desc: &str, on: Option<bool>, action:
             }
             ui.add_space(6.0);
             match on {
-                Some(true) => t::pill(ui, "включено", t::GREEN),
-                Some(false) => t::pill(ui, "выключено", t::MUTED),
-                None => t::pill(ui, "неизвестно", t::FAINT),
+                Some(true) => t::pill(ui, "включено", t::success()),
+                Some(false) => t::pill(ui, "выключено", t::muted()),
+                None => t::pill(ui, "неизвестно", t::faint()),
             }
         });
     });
@@ -4376,7 +4500,7 @@ fn dashboard_gauge(
 ) {
     t::card().show(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(12.0).color(t::MUTED));
+            ui.label(RichText::new(title).size(12.0).color(t::muted()));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format!("{:.0}%", pct))
@@ -4396,17 +4520,17 @@ fn dashboard_gauge(
             ui.add_space(26.0);
         }
         ui.add_space(2.0);
-        ui.label(RichText::new(value).size(11.5).color(t::MUTED));
+        ui.label(RichText::new(value).size(11.5).color(t::muted()));
     });
 }
 
 fn load_color(v: f32) -> Color32 {
     if v < 50.0 {
-        t::GREEN
+        t::success()
     } else if v < 80.0 {
-        t::YELLOW
+        t::warning()
     } else {
-        t::RED
+        t::danger()
     }
 }
 

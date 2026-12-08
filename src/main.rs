@@ -23,6 +23,16 @@ mod updater;
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--config-dir") {
+        let Some(dir) = args
+            .get(i + 1)
+            .filter(|p| !p.is_empty() && !p.starts_with("--"))
+        else {
+            eprintln!("--config-dir: укажи папку настроек");
+            std::process::exit(2);
+        };
+        settings::select_config_dir(PathBuf::from(dir));
+    }
     if args.iter().any(|a| a == "--check-updates") {
         match selfupdate::check_latest() {
             Ok(r) => {

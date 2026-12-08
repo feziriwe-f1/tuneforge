@@ -148,16 +148,25 @@ pub fn list_apps() -> Vec<InstalledApp> {
 
 /// Best command for removing this app: the installer's quiet command when it
 /// exists (after the UI confirmation), otherwise the normal uninstall string.
+///
+/// Whitespace-only values are treated as absent so a bad registry entry falls
+/// back to the normal uninstall string instead of silently disabling removal.
 pub fn uninstall_command(app: &InstalledApp) -> Option<String> {
-    app.quiet_uninstall_string
-        .clone()
-        .or_else(|| app.uninstall_string.clone())
-        .filter(|s| !s.trim().is_empty())
+    [
+        app.quiet_uninstall_string.as_deref(),
+        app.uninstall_string.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| !s.trim().is_empty())
+    .map(str::to_string)
 }
 
 /// Whether the command is silent (no wizard) — used for the confirmation text.
 pub fn is_silent(app: &InstalledApp) -> bool {
-    app.quiet_uninstall_string.is_some()
+    app.quiet_uninstall_string
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 /// Run the uninstaller in the background and report the real result.
@@ -359,6 +368,28 @@ fn last_line(s: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Removes the directory even when an assertion panics.
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn app(quiet: Option<&str>, normal: Option<&str>) -> InstalledApp {
+        InstalledApp {
+            name: "Test".into(),
+            version: String::new(),
+            publisher: String::new(),
+            install_location: None,
+            uninstall_string: normal.map(str::to_string),
+            quiet_uninstall_string: quiet.map(str::to_string),
+            size_bytes: None,
+            install_date: None,
+            scope: "HKCU".into(),
+        }
+    }
+
     #[test]
     fn splits_quoted_uninstaller_with_args() {
         let (program, args) =
@@ -404,62 +435,179 @@ mod tests {
     fn spawn_quoted_exe_with_spaces_and_args() {
         // Reproduces the exact registry shape that used to fail through cmd /C:
         // "C:\...\dummy uninstall.exe" /C exit 0
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let source = std::path::Path::new(&root).join("System32").join("cmd.exe");
+        if !source.is_file() {
+            return; // nothing safe to spawn with
+        }
         let dir = std::env::temp_dir().join(format!("tuneforge_unins_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDir(dir.clone());
         let exe = dir.join("dummy uninstall.exe");
-        std::fs::copy(r"C:\Windows\System32\cmd.exe", &exe).unwrap();
+        std::fs::copy(&source, &exe).unwrap();
 
-        let app = InstalledApp {
-            name: "Dummy".into(),
-            version: String::new(),
-            publisher: String::new(),
-            install_location: None,
-            uninstall_string: None,
-            quiet_uninstall_string: Some(format!("\"{}\" /C exit 0", exe.display())),
-            size_bytes: None,
-            install_date: None,
-            scope: "HKCU".into(),
-        };
-        let rx = spawn_uninstall(app).expect("spawn");
+        let rx = spawn_uninstall(app(Some(&format!("\"{}\" /C exit 0", exe.display())), None))
+            .expect("spawn");
         let result = rx
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("uninstall result");
         assert!(result.is_ok(), "{result:?}");
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_command_rejects_empty_and_unterminated_commands() {
+        assert!(split_command("").is_err());
+        assert!(split_command("   ").is_err());
+        assert!(split_command("\"C:\\unterminated").is_err());
+    }
+
+    #[test]
+    fn split_command_handles_quoted_program_without_args() {
+        let (program, args) = split_command(r#""C:\Program Files\App\unins000.exe""#).unwrap();
+        assert_eq!(program, r"C:\Program Files\App\unins000.exe");
+        assert!(args.is_empty());
+    }
+
+    #[test]
+    fn split_command_finds_uppercase_exe_extension() {
+        let (program, args) = split_command(r"C:\Apps\Foo\UNINS000.EXE /SILENT").unwrap();
+        assert_eq!(program, r"C:\Apps\Foo\UNINS000.EXE");
+        assert_eq!(args, vec!["/SILENT"]);
+    }
+
+    #[test]
+    fn split_command_without_extension_splits_on_whitespace() {
+        let (program, args) = split_command("MsiExec.exe /X{ABC-123}").unwrap();
+        assert_eq!(program, "MsiExec.exe");
+        assert_eq!(args, vec!["/X{ABC-123}"]);
+        let (program, args) = split_command("customtool /quiet").unwrap();
+        assert_eq!(program, "customtool");
+        assert_eq!(args, vec!["/quiet"]);
+    }
+
+    #[test]
+    fn split_command_expands_environment_variables() {
+        std::env::set_var("TUNEFORGE_UNINS_DIR", r"C:\Tools");
+        let (program, args) =
+            split_command(r#""%TUNEFORGE_UNINS_DIR%\unins.exe" /D=%TUNEFORGE_UNINS_DIR%\out"#)
+                .unwrap();
+        assert_eq!(program, r"C:\Tools\unins.exe");
+        assert_eq!(args, vec![r"/D=C:\Tools\out"]);
+    }
+
+    #[test]
+    fn windows_argument_parser_handles_quotes_and_backslashes() {
+        assert_eq!(parse_args("a b"), vec!["a", "b"]);
+        assert_eq!(parse_args(r#"a "b c" d"#), vec!["a", "b c", "d"]);
+        assert_eq!(parse_args(r#"a "" b"#), vec!["a", "", "b"]);
+        // A single backslash before a quote escapes it (stays literal)…
+        assert_eq!(parse_args(r#"\"x\""#), vec!["\"x\""]);
+        // …while a doubled backslash leaves a trailing backslash and closes the quote.
+        assert_eq!(parse_args(r#""C:\dir\\""#), vec![r"C:\dir\"]);
+        assert_eq!(parse_args("   "), Vec::<String>::new());
+    }
+
+    #[test]
+    fn expand_env_leaves_unknown_and_unclosed_variables_alone() {
+        std::env::set_var("TUNEFORGE_A", "1");
+        std::env::set_var("TUNEFORGE_B", "2");
+        assert_eq!(expand_env("%TUNEFORGE_A%%TUNEFORGE_B%"), "12");
+        assert_eq!(expand_env("%TUNEFORGE_A%x"), "1x");
+        assert_eq!(expand_env("100%"), "100%");
+        assert_eq!(expand_env("%UNCLOSED"), "%UNCLOSED");
+        assert_eq!(expand_env("%%"), "%%");
+        assert_eq!(expand_env(""), "");
+    }
+
+    #[test]
+    fn explains_known_msi_and_permission_codes() {
+        for code in [5, 740] {
+            assert!(explain_failure(code, "").contains("администратора"));
+        }
+        assert!(explain_failure(1602, "").contains("отменено"));
+        assert!(explain_failure(1603, "").contains("1603"));
+        assert!(explain_failure(1605, "").contains("уже удалена"));
+        assert!(explain_failure(1618, "").contains("другая установка"));
+
+        let detailed = explain_failure(9, "  some detail  ");
+        assert!(detailed.starts_with("Код 9:"), "{detailed}");
+        assert!(detailed.contains("some detail"));
+        // Detail is capped at 200 chars.
+        let long = explain_failure(9, &"z".repeat(500));
+        assert!(long.chars().count() < 260, "{}", long.chars().count());
+    }
+
+    #[test]
+    fn last_line_skips_trailing_blank_lines() {
+        assert_eq!(last_line("a\r\n\r\n  b  \n\n"), Some("b".into()));
+        assert_eq!(last_line("\n \n"), None);
+    }
+
+    #[test]
+    fn quiet_and_normal_commands_fall_back_correctly() {
+        let mut a = app(Some("unins.exe /S"), Some("unins.exe /gui"));
+        assert_eq!(uninstall_command(&a).as_deref(), Some("unins.exe /S"));
+        assert!(is_silent(&a));
+
+        // Whitespace-only quiet string must not shadow the real command.
+        a.quiet_uninstall_string = Some("   ".into());
+        assert_eq!(uninstall_command(&a).as_deref(), Some("unins.exe /gui"));
+        assert!(!is_silent(&a));
+
+        a.quiet_uninstall_string = Some(String::new());
+        a.uninstall_string = Some(String::new());
+        assert_eq!(uninstall_command(&a), None);
+    }
+
+    #[test]
+    fn spawn_uninstall_rejects_apps_without_a_command() {
+        assert!(spawn_uninstall(app(None, None)).is_err());
+        assert!(spawn_uninstall(app(Some("  "), Some("\t"))).is_err());
+    }
+
+    #[test]
+    fn spawn_uninstall_reports_a_missing_executable() {
+        let rx = spawn_uninstall(app(
+            Some(r#""C:\tuneforge-no-such-dir-1234\nope.exe" /S"#),
+            None,
+        ))
+        .expect("spawn");
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("result");
+        let err = result.unwrap_err();
+        assert!(err.contains("Не удалось запустить"), "{err}");
+    }
+
+    #[test]
+    fn list_apps_readonly_invariants() {
+        // Read-only probe of the three Uninstall roots; no writes.
+        let apps = list_apps();
+        for a in &apps {
+            assert!(!a.name.trim().is_empty());
+            assert!(["HKCU", "HKLM", "HKLM (x86)"].contains(&a.scope.as_str()));
+            if let Some(loc) = &a.install_location {
+                assert!(
+                    loc.is_dir(),
+                    "install_location must exist: {}",
+                    loc.display()
+                );
+            }
+            if let Some(size) = a.size_bytes {
+                assert_eq!(size % 1024, 0, "EstimatedSize (KB) must convert to bytes");
+            }
+        }
+        // Sorted case-insensitively by name.
+        for pair in apps.windows(2) {
+            assert!(pair[0].name.to_lowercase() <= pair[1].name.to_lowercase());
+        }
     }
 
     #[test]
     fn explains_inno_code_one_as_running_app() {
         let msg = explain_failure(1, "");
         assert!(msg.contains("запущена"), "{msg}");
-    }
-
-    #[test]
-    fn expands_environment_variables() {
-        std::env::set_var("TUNEFORGE_TEST_VAR", "hello");
-        assert_eq!(expand_env("%TUNEFORGE_TEST_VAR%\\x"), "hello\\x");
-        assert_eq!(expand_env("%NO_SUCH_VAR_12345%"), "%NO_SUCH_VAR_12345%");
-    }
-
-    #[test]
-    fn uninstall_command_prefers_quiet() {
-        let mut app = InstalledApp {
-            name: "Test".into(),
-            version: String::new(),
-            publisher: String::new(),
-            install_location: None,
-            uninstall_string: Some("unins.exe /gui".into()),
-            quiet_uninstall_string: Some("unins.exe /S".into()),
-            size_bytes: None,
-            install_date: None,
-            scope: "HKCU".into(),
-        };
-        assert_eq!(uninstall_command(&app).as_deref(), Some("unins.exe /S"));
-        assert!(is_silent(&app));
-        app.quiet_uninstall_string = None;
-        assert_eq!(uninstall_command(&app).as_deref(), Some("unins.exe /gui"));
-        assert!(!is_silent(&app));
     }
 }
 

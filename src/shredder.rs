@@ -60,7 +60,14 @@ pub fn shred(files: &[PathBuf], control: &ShredControl) -> ShredReport {
 }
 
 fn shred_one(path: &Path, control: &ShredControl) -> Result<u64, String> {
-    let len = fs::metadata(path).map_err(|e| e.to_string())?.len();
+    // Never follow a link: opening a symlink for writing would overwrite the
+    // target file while deleting only the link, silently destroying data that
+    // was never selected. Refuse anything that is not a regular file.
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("не обычный файл (ссылка или каталог)".into());
+    }
+    let len = meta.len();
     let mut file = OpenOptions::new()
         .write(true)
         .open(path)
@@ -124,10 +131,16 @@ fn fill_random(buf: &mut [u8], state: &mut u64) {
 mod tests {
     use super::*;
     use std::io::Read;
+    use std::sync::atomic::AtomicU64;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("tuneforge_shred_{}_{}", name, std::process::id()));
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tuneforge_shred_{}_{}_{}",
+            name,
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -181,6 +194,150 @@ mod tests {
         assert_eq!(report.files, 1);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shredding_a_symlink_must_not_touch_its_target() {
+        let dir = temp_dir("symlink");
+        let target = dir.join("target.bin");
+        let original = b"important original payload";
+        fs::write(&target, original).unwrap();
+        let link = dir.join("link.bin");
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            eprintln!("symlink creation unavailable; skipping link assertions");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let control = ShredControl::new();
+        let report = shred(&[link.clone()], &control);
+
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            original,
+            "target content must be untouched"
+        );
+        assert!(
+            link.exists(),
+            "shred must refuse a symlink instead of silently unlinking it"
+        );
+        assert_eq!(report.files, 0);
+        assert!(!report.errors.is_empty(), "refusal must be reported");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zero_length_file_is_removed_and_reported() {
+        let dir = temp_dir("zero");
+        let path = dir.join("empty.bin");
+        fs::write(&path, b"").unwrap();
+        let report = shred(&[path.clone()], &ShredControl::new());
+        assert_eq!(report.files, 1);
+        assert_eq!(report.bytes, 0);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hard_link_keeps_its_other_name_but_content_is_overwritten() {
+        let dir = temp_dir("hardlink");
+        let first = dir.join("first.bin");
+        let second = dir.join("second.bin");
+        let original = vec![9u8; 64 * 1024];
+        fs::write(&first, &original).unwrap();
+        fs::hard_link(&first, &second).unwrap();
+
+        let report = shred(&[first.clone()], &ShredControl::new());
+        assert_eq!(report.files, 1, "{:?}", report.errors);
+        assert_eq!(report.bytes, 64 * 1024);
+        assert!(!first.exists(), "the requested name must be removed");
+        assert!(second.exists(), "shred only removes the path it was given");
+        let after = fs::read(&second).unwrap();
+        assert_eq!(after.len(), original.len());
+        assert_ne!(after, original, "shared file content must be overwritten");
+        assert!(!dir.read_dir().unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".tf-shred")
+        }));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellation_before_start_leaves_files_intact() {
+        let dir = temp_dir("cancel");
+        let path = dir.join("keep.bin");
+        let original = b"do not touch";
+        fs::write(&path, original).unwrap();
+        let control = ShredControl::new();
+        control.cancel.store(true, Ordering::Relaxed);
+
+        let report = shred(&[path.clone()], &control);
+        assert_eq!(report.files, 0);
+        assert!(report.errors.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_file_is_preserved_when_overwrite_fails() {
+        let dir = temp_dir("readonly");
+        let path = dir.join("locked.bin");
+        let original = b"read only data";
+        fs::write(&path, original).unwrap();
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&path, perms).unwrap();
+
+        let report = shred(&[path.clone()], &ShredControl::new());
+        assert_eq!(report.files, 0);
+        assert!(
+            !report.errors.is_empty(),
+            "an overwrite that never happened must be reported"
+        );
+        assert!(path.exists(), "failed shred must not delete the file");
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let mut perms = fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(false);
+        fs::set_permissions(&path, perms).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn directory_path_is_refused_without_removal() {
+        let dir = temp_dir("dir");
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let report = shred(&[sub.clone()], &ShredControl::new());
+        assert_eq!(report.files, 0);
+        assert_eq!(report.errors.len(), 1);
+        assert!(sub.is_dir());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn collect_files_skips_links_and_missing_paths() {
+        let dir = temp_dir("collect_links");
+        let target = dir.join("target.bin");
+        fs::write(&target, b"x").unwrap();
+        let link = dir.join("link.bin");
+        let link_ok = std::os::windows::fs::symlink_file(&target, &link).is_ok();
+        let missing = dir.join("gone.bin");
+
+        let mut paths = vec![target.clone(), missing];
+        if link_ok {
+            paths.push(link.clone());
+        }
+        let (files, skipped) = collect_files(&paths);
+        assert_eq!(files, vec![target.clone()]);
+        assert_eq!(skipped, if link_ok { 2 } else { 1 });
+        assert!(link_ok || !link.exists(), "no stray link fixture");
         let _ = fs::remove_dir_all(&dir);
     }
 }

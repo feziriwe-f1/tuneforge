@@ -1,0 +1,71 @@
+{
+  "defaultTheme": "Alloy",
+  "themes": ["Alloy", "Pulse", "Ember", "Atelier", "Aurora", "Classic"],
+  "pages": [
+    { "title": "Обзор", "slug": "obzor" },
+    { "title": "Очистка", "slug": "ochistka" },
+    { "title": "Приватность", "slug": "privatnost" },
+    { "title": "Оптимизация", "slug": "optimizatsiya" },
+    { "title": "Диск", "slug": "disk" },
+    { "title": "Файлы", "slug": "fajly" },
+    { "title": "Шредер", "slug": "shreder" },
+    { "title": "Программы", "slug": "programmy" },
+    { "title": "Обновления", "slug": "obnovleniya" },
+    { "title": "Автозагрузка", "slug": "avtozagruzka" },
+    { "title": "Процессы", "slug": "processy" },
+    { "title": "Настройки", "slug": "nastrojki" },
+    { "title": "О программе", "slug": "o-programme" }
+  ],
+  "pageOrders": {
+    "design": ["obzor", "processy", "ochistka", "optimizatsiya", "disk", "fajly", "avtozagruzka", "privatnost", "shreder", "programmy", "obnovleniya", "nastrojki", "o-programme"],
+    "atelier": ["obzor", "optimizatsiya", "processy", "ochistka", "privatnost", "disk", "fajly", "shreder", "programmy", "obnovleniya", "avtozagruzka", "nastrojki", "o-programme"],
+    "standard": ["obzor", "ochistka", "privatnost", "optimizatsiya", "disk", "fajly", "shreder", "programmy", "obnovleniya", "avtozagruzka", "processy", "nastrojki", "o-programme"]
+  },
+  "themePageOrder": {
+    "Alloy": "design",
+    "Pulse": "design",
+    "Ember": "design",
+    "Atelier": "atelier",
+    "Aurora": "standard",
+    "Classic": "standard"
+  },
+  "cardTitles": {
+    "Alloy": "Alloy",
+    "Pulse": "Pulse",
+    "Ember": "Ember",
+    "Atelier": "Atelier",
+    "Aurora": "Aurora",
+    "Classic": "Классика"
+  },
+  "themeButtons": {
+    "Alloy": "Включить Alloy",
+    "Pulse": "Включить Pulse",
+    "Ember": "Включить Ember",
+    "Atelier": "Включить Atelier",
+    "Aurora": "Включить Aurora",
+    "Classic": "Включить Классику"
+  },
+  "legacyThemes": ["Atelier", "Aurora", "Classic"],
+  "legacyApplyButton": "Применить",
+  "forbiddenActionNames": [
+    "Очистить",
+    "Удалить",
+    "Применить",
+    "Сохранить",
+    "Запустить",
+    "Оптимизировать",
+    "Завершить",
+    "Разустановить",
+    "Установить"
+  ],
+  "accents": {
+    "Alloy": [18, 103, 94],
+    "Pulse": [108, 224, 250],
+    "Ember": [255, 186, 148],
+    "Atelier": [212, 185, 134],
+    "Aurora": [139, 92, 246],
+    "Classic": [255, 138, 61]
+  },
+  "accentTolerance": 10,
+  "minAccentPixels": 40
+}

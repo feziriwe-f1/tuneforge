@@ -23,6 +23,8 @@ pub struct FolderSlice {
 
 /// Walk each root (symlinks not followed, errors ignored) and sum file sizes.
 /// Returns slices sorted by size descending. Cancellation returns partial data.
+/// `progress` receives cumulative bytes walked so far (the UI stores the value
+/// directly); it is not called with per-file sizes.
 pub fn scan(
     roots: &[(String, PathBuf)],
     cancel: &AtomicBool,
@@ -30,6 +32,7 @@ pub fn scan(
 ) -> Vec<FolderSlice> {
     let mut slices: Vec<FolderSlice> = Vec::with_capacity(roots.len());
     let mut entries_seen: usize = 0;
+    let mut walked: u64 = 0;
     let mut cancelled = false;
 
     'roots: for (label, path) in roots {
@@ -47,6 +50,7 @@ pub fn scan(
 
         let walker = WalkDir::new(path)
             .follow_links(false)
+            .follow_root_links(false)
             .into_iter()
             .filter_map(Result::ok);
 
@@ -67,7 +71,8 @@ pub fn scan(
             if let Ok(metadata) = entry.metadata() {
                 let len = metadata.len();
                 bytes = bytes.saturating_add(len);
-                progress(len);
+                walked = walked.saturating_add(len);
+                progress(walked);
             }
         }
 
@@ -114,10 +119,12 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     fn temp_root(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "tuneforge_diskusage_{}_{}",
+            "tuneforge_diskusage_{}_{}_{}",
             tag,
-            std::process::id()
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -143,14 +150,14 @@ mod tests {
         }
 
         let cancel = AtomicBool::new(false);
-        let progress_total = AtomicU64::new(0);
+        let last_progress = AtomicU64::new(0);
         let roots = vec![
             ("small".to_string(), small.clone()),
             ("big".to_string(), big.clone()),
         ];
 
         let slices = scan(&roots, &cancel, &|n: u64| {
-            progress_total.fetch_add(n, Ordering::Relaxed);
+            last_progress.store(n, Ordering::Relaxed);
         });
 
         assert_eq!(slices.len(), 2);
@@ -160,7 +167,11 @@ mod tests {
         assert_eq!(slices[1].label, "small");
         assert_eq!(slices[1].bytes, 100 * 1024);
         assert_eq!(slices[1].path, small);
-        assert_eq!(progress_total.load(Ordering::Relaxed), 400 * 1024);
+        assert_eq!(
+            last_progress.load(Ordering::Relaxed),
+            400 * 1024,
+            "final progress is cumulative bytes walked"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -214,5 +225,87 @@ mod tests {
         assert_eq!(none_bytes, 0);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn progress_value_is_cumulative_for_the_ui() {
+        let root = temp_root("progress");
+        for i in 0..10 {
+            write_file(&root.join(format!("a{i}.bin")), 30 * 1024);
+            write_file(&root.join(format!("b{i}.bin")), 10 * 1024);
+        }
+        let roots = vec![("root".to_string(), root.clone())];
+        let cancel = AtomicBool::new(false);
+        // app.rs stores the callback value directly: it must be cumulative.
+        let last = AtomicU64::new(0);
+        let slices = scan(&roots, &cancel, &|n: u64| {
+            last.store(n, Ordering::Relaxed);
+        });
+        assert_eq!(slices[0].bytes, 400 * 1024);
+        assert_eq!(
+            last.load(Ordering::Relaxed),
+            400 * 1024,
+            "UI progress must be total bytes, not the last file size"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_root_yields_zero_slice_without_panicking() {
+        let root = temp_root("missing");
+        let missing = root.join("does-not-exist");
+        let cancel = AtomicBool::new(false);
+        let slices = scan(&[("gone".to_string(), missing.clone())], &cancel, &|_| {});
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].bytes, 0);
+        assert_eq!(slices[0].path, missing);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn symlinked_directory_is_not_followed() {
+        let root = temp_root("symlink");
+        let outside = temp_root("symlink_outside");
+        write_file(&root.join("inside.bin"), 1024);
+        write_file(&outside.join("external.bin"), 8192);
+        let link = root.join("linked");
+        let link_ok = std::os::windows::fs::symlink_dir(&outside, &link).is_ok();
+
+        let cancel = AtomicBool::new(false);
+        let slices = scan(&[("root".to_string(), root.clone())], &cancel, &|_| {});
+        assert_eq!(
+            slices[0].bytes, 1024,
+            "files behind a directory link must not be counted"
+        );
+        if link_ok {
+            assert!(link.exists());
+        }
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn symlinked_scan_root_itself_is_not_walked() {
+        let root = temp_root("rootlink");
+        let outside = temp_root("rootlink_outside");
+        write_file(&outside.join("external.bin"), 4096);
+        let link = root.join("linked-root");
+        if std::os::windows::fs::symlink_dir(&outside, &link).is_err() {
+            eprintln!("symlink creation unavailable; skipping linked-root assertion");
+            let _ = fs::remove_dir_all(&root);
+            let _ = fs::remove_dir_all(&outside);
+            return;
+        }
+        let cancel = AtomicBool::new(false);
+        let slices = scan(&[("link".to_string(), link)], &cancel, &|_| {});
+        assert_eq!(slices.len(), 1);
+        assert_eq!(
+            slices[0].bytes, 0,
+            "a root reached through a link must not be counted"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

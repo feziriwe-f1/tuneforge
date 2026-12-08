@@ -272,11 +272,16 @@ pub fn reveal_in_explorer(path: &Path) {
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     fn temp_root(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("tuneforge_test_{}_{}", tag, std::process::id()));
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "tuneforge_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).unwrap();
         dir
@@ -333,6 +338,164 @@ mod tests {
             files.len() < 20,
             "cancelled scan must not return everything"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_skips_pruned_directories() {
+        let dir = temp_root("prune");
+        fs::write(dir.join("keep.bin"), vec![1u8; 200 * 1024]).unwrap();
+        for name in ["target", "node_modules", ".git", "OneDrive - Contoso"] {
+            let sub = dir.join(name);
+            fs::create_dir_all(&sub).unwrap();
+            fs::write(sub.join("heavy.bin"), vec![2u8; 400 * 1024]).unwrap();
+        }
+
+        let cancel = AtomicBool::new(false);
+        let files = scan_big_files(&[dir.clone()], 100 * 1024, &cancel, &|_| {});
+        assert_eq!(
+            files.len(),
+            1,
+            "{:?}",
+            files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+        assert_eq!(files[0].path, dir.join("keep.bin"));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scan_respects_min_size_boundary() {
+        let dir = temp_root("boundary");
+        let exact = dir.join("exact.bin");
+        fs::write(&exact, vec![3u8; 100 * 1024]).unwrap();
+        fs::write(dir.join("below.bin"), vec![3u8; 100 * 1024 - 1]).unwrap();
+        fs::write(dir.join("empty.bin"), b"").unwrap();
+        fs::write(dir.join("big.bin"), vec![3u8; 200 * 1024]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let files = scan_big_files(&[dir.clone()], 100 * 1024, &cancel, &|_| {});
+        assert_eq!(files.len(), 2, "exactly-at-threshold must be included");
+        assert!(files.iter().all(|f| f.size >= 100 * 1024));
+        assert!(files.iter().any(|f| f.path == exact));
+        assert_eq!(files[0].size, 200 * 1024, "sorted descending");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scan_skips_file_symlinks() {
+        let dir = temp_root("symlink");
+        let outside = temp_root("symlink_outside");
+        let target = outside.join("far.bin");
+        fs::write(&target, vec![4u8; 300 * 1024]).unwrap();
+        let link = dir.join("linked.bin");
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            eprintln!("symlink creation unavailable; skipping link assertion");
+            let _ = fs::remove_dir_all(dir);
+            let _ = fs::remove_dir_all(outside);
+            return;
+        }
+
+        let cancel = AtomicBool::new(false);
+        let files = scan_big_files(&[dir.clone()], 100 * 1024, &cancel, &|_| {});
+        assert!(
+            files.iter().all(|f| f.path != link),
+            "a symlink must not be reported as the big file"
+        );
+        assert!(files.is_empty(), "target is outside the scanned root");
+        let _ = fs::remove_dir_all(dir);
+        let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn duplicates_hash_across_multiple_chunks() {
+        let dir = temp_root("chunks");
+        let payload = vec![5u8; 1536 * 1024]; // 1.5 MiB > HASH_CHUNK
+        fs::write(dir.join("one.bin"), &payload).unwrap();
+        fs::write(dir.join("sub").join("two.bin"), &payload).unwrap();
+        let mut same_size_other = payload.clone();
+        same_size_other[0] = 6;
+        fs::write(dir.join("three.bin"), &same_size_other).unwrap();
+        // Below the threshold: identical but never considered.
+        fs::write(dir.join("small-a.bin"), vec![7u8; 1024]).unwrap();
+        fs::write(dir.join("small-b.bin"), vec![7u8; 1024]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let groups = find_duplicates(&[dir.clone()], 1024 * 1024, &cancel, &|_| {});
+        assert_eq!(groups.len(), 1, "{:?}", groups.len());
+        assert_eq!(groups[0].size, 1536 * 1024);
+        assert_eq!(groups[0].paths.len(), 2);
+        assert!(groups[0].paths.iter().all(|p| p.starts_with(&dir)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_scan_honours_pre_cancel() {
+        let dir = temp_root("dup_cancel");
+        let payload = vec![8u8; 1024 * 1024];
+        fs::write(dir.join("a.bin"), &payload).unwrap();
+        fs::write(dir.join("b.bin"), &payload).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let groups = find_duplicates(&[dir.clone()], 1024, &cancel, &|_| {});
+        assert!(groups.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn duplicate_scan_cancels_from_progress_callback() {
+        let dir = temp_root("dup_progress_cancel");
+        let payload = vec![9u8; 2 * 1024 * 1024];
+        fs::write(dir.join("a.bin"), &payload).unwrap();
+        fs::write(dir.join("b.bin"), &payload).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let groups = find_duplicates(&[dir.clone()], 1024, &cancel, &|hashed| {
+            if hashed > 0 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(
+            groups.is_empty(),
+            "cancelling during the first hash must stop before a group forms"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn overlapping_roots_do_not_duplicate_paths() {
+        let dir = temp_root("overlap");
+        let payload = vec![10u8; 1024 * 1024];
+        fs::write(dir.join("a.bin"), &payload).unwrap();
+        fs::write(dir.join("b.bin"), &payload).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let groups = find_duplicates(&[dir.clone(), dir.clone()], 1024, &cancel, &|_| {});
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].paths.len(),
+            2,
+            "the same path visited via two roots must be deduplicated"
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn big_file_scan_cancels_from_progress_callback() {
+        let dir = temp_root("big_progress_cancel");
+        for i in 0..20 {
+            fs::write(dir.join(format!("f{i}.bin")), vec![i as u8; 150 * 1024]).unwrap();
+        }
+        let cancel = AtomicBool::new(false);
+        let seen = AtomicU64::new(0);
+        let files = scan_big_files(&[dir.clone()], 100 * 1024, &cancel, &|bytes| {
+            seen.store(bytes, Ordering::Relaxed);
+            if bytes > 3 * 150 * 1024 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(files.len() < 20, "cancelled walk must be partial");
+        assert!(files.iter().all(|f| f.path.starts_with(&dir)));
         let _ = fs::remove_dir_all(dir);
     }
 }

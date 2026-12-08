@@ -502,42 +502,163 @@ mod tests {
         assert_eq!(rep.freed, 0);
     }
 
-    #[test]
-    fn closes_matching_fake_process() {
-        // Safe end-to-end check of the killer: use "arc.exe", which is not
-        // part of this machine's normal workload, and skip if it is running.
-        let mut sys = sysinfo::System::new_all();
-        sys.refresh_all();
-        if sys
-            .processes()
-            .values()
-            .any(|p| p.name().to_string_lossy().eq_ignore_ascii_case("arc.exe"))
-        {
-            return;
+    /// Kills the spawned child and removes its temp directory even if the test
+    /// panics, so a failed assertion cannot leak a process or files.
+    struct ProbeGuard {
+        child: Option<std::process::Child>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for ProbeGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
         }
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let dir = std::env::temp_dir().join("tuneforge-kill-test");
+    }
+
+    #[test]
+    fn kills_only_the_uniquely_named_probe_process() {
+        // Regression for the old test that reused "arc.exe": if a real Arc
+        // browser was running (or was started mid-test) the killer would close
+        // the user's browser. A name unique to this process run cannot collide.
+        let unique = format!(
+            "tfprobe_{}_{}.exe",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(format!("tuneforge-kill-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let fake = dir.join("arc.exe");
-        std::fs::copy(
-            std::path::Path::new(&root).join("System32").join("cmd.exe"),
-            &fake,
-        )
-        .expect("copy cmd.exe");
-        let mut child = Command::new(&fake)
-            .args(["/C", "ping", "-n", "30", "127.0.0.1"])
+
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        let source = std::path::Path::new(&root)
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe");
+        if !source.is_file() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // no PowerShell on this host — nothing safe to probe with
+        }
+        let fake = dir.join(&unique);
+        std::fs::copy(&source, &fake).expect("copy powershell.exe");
+
+        // `Start-Sleep` runs inside powershell, so killing the probe leaves no
+        // orphaned child process behind.
+        let child = Command::new(&fake)
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 120"])
             .spawn()
-            .expect("spawn fake arc.exe");
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        let rep = close_matching(&["arc.exe"]);
+            .expect("spawn unique probe");
+        let _guard = ProbeGuard {
+            child: Some(child),
+            dir,
+        };
+
+        // Wait until sysinfo can see the process before asking the killer to act.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut sys = sysinfo::System::new_all();
+            sys.refresh_all();
+            let visible = sys
+                .processes()
+                .values()
+                .any(|p| p.name().to_string_lossy().eq_ignore_ascii_case(&unique));
+            if visible || std::time::Instant::now() >= deadline {
+                assert!(visible, "probe {unique} never appeared in the process list");
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let rep = close_matching(&[unique.as_str()]);
         assert!(
-            rep.closed.iter().any(|n| n == "arc.exe"),
-            "expected arc.exe in closed list, got {:?}",
-            rep.closed
+            rep.closed.iter().any(|n| n == &unique),
+            "expected {unique} in closed list, got {:?} (failed: {:?})",
+            rep.closed,
+            rep.failed
         );
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            rep.failed.is_empty(),
+            "unexpected failures: {:?}",
+            rep.failed
+        );
+        assert!(rep.freed > 0, "killed probe should report freed memory");
+    }
+
+    #[test]
+    fn killing_an_empty_target_list_is_a_noop() {
+        let rep = close_matching::<&str>(&[]);
+        assert!(rep.closed.is_empty());
+        assert!(rep.failed.is_empty());
+        assert_eq!(rep.freed, 0);
+    }
+
+    #[test]
+    fn does_not_match_partial_or_similar_process_names() {
+        // Names must match exactly (lower-cased); "chrome.exe.bak" or "chrome"
+        // must never be closed as if they were a browser.
+        let rep = close_matching(&["tuneforge_no_such_process_92f1.exe"]);
+        assert!(rep.closed.is_empty());
+        assert!(rep.failed.is_empty());
+    }
+
+    #[test]
+    fn parses_powercfg_without_a_guid() {
+        assert!(parse_plan("Power Scheme GUID: not-a-guid\r\n").is_none());
+        assert!(parse_plan("").is_none());
+    }
+
+    #[test]
+    fn parses_powercfg_guid_independent_of_case() {
+        let text =
+            "GUID схемы электропитания: 8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C  (High performance)\r\n";
+        let plan = parse_plan(text).expect("plan");
+        assert_eq!(plan.guid, "8C5E7FDA-E8BF-4A96-9A85-A6E23A8C635C");
+        assert_eq!(plan.name, "Высокая производительность");
+    }
+
+    #[test]
+    fn plan_names_cover_all_builtin_schemes() {
+        assert_eq!(
+            friendly_plan_name(HIGH_PERFORMANCE),
+            "Высокая производительность"
+        );
+        assert_eq!(friendly_plan_name(BALANCED), "Сбалансированная");
+        assert_eq!(
+            friendly_plan_name("a1841308-3541-4fab-bc81-f71556f20b4a"),
+            "Экономия энергии"
+        );
+        assert_eq!(
+            friendly_plan_name("00000000-0000-0000-0000-000000000000"),
+            "Другой план"
+        );
+    }
+
+    #[test]
+    fn every_preset_target_is_a_normalized_exe_name() {
+        for preset in [GamePreset::Balanced, GamePreset::Max] {
+            for name in preset.targets() {
+                assert_eq!(
+                    *name,
+                    name.to_lowercase(),
+                    "target {name} must be lowercase"
+                );
+                assert!(name.ends_with(".exe"), "target {name} must be an exe name");
+            }
+        }
+        let mut max = GamePreset::Max.targets().to_vec();
+        max.sort_unstable();
+        let deduped = {
+            let mut m = max.clone();
+            m.dedup();
+            m
+        };
+        assert_eq!(max, deduped, "MAX_TARGETS must not contain duplicates");
     }
 }
